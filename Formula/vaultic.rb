@@ -4,7 +4,7 @@
 class Vaultic < Formula
   desc "Local-first, hardware-backed password manager with CLI, TUI, and GUI"
   homepage "https://github.com/punitmishra/vaultic"
-  version "2.3.2"
+  version "2.3.3"
   license "MIT"
 
   # The sha256 values below are kept current by the update-homebrew job in
@@ -14,23 +14,23 @@ class Vaultic < Formula
   on_macos do
     on_arm do
       url "https://github.com/punitmishra/vaultic/releases/download/v#{version}/vaultic-macos-aarch64.tar.gz"
-      sha256 "e118634b25f497f7c9e7caeec5cc49385d1486d4de4695215c5a9f8e8f1ea724"
+      sha256 "ae80fe1325d2a88a81c0931a3ba0ec372fa870efeaf3a49f1b62c4979a08227e"
     end
     on_intel do
       # Intel macOS uses the ARM64 binary via Rosetta 2.
       url "https://github.com/punitmishra/vaultic/releases/download/v#{version}/vaultic-macos-aarch64.tar.gz"
-      sha256 "e118634b25f497f7c9e7caeec5cc49385d1486d4de4695215c5a9f8e8f1ea724"
+      sha256 "ae80fe1325d2a88a81c0931a3ba0ec372fa870efeaf3a49f1b62c4979a08227e"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/punitmishra/vaultic/releases/download/v#{version}/vaultic-linux-aarch64.tar.gz"
-      sha256 "7d6a0a328a66d1a67ae71d6f23a4bc144074b8fb33a4917243546367c7d975ac"
+      sha256 "ab247e730595b458f385cddc3529be70aeeb50b5e9fed83e82d6d6393f6c9252"
     end
     on_intel do
       url "https://github.com/punitmishra/vaultic/releases/download/v#{version}/vaultic-linux-x86_64.tar.gz"
-      sha256 "80ea0613ee4e187a841a93fa6a39fa714c0f1d4619fd4fc9bed323eeb57e31c5"
+      sha256 "7fdc9bb5f5d4e8713ad05cee9fadee2db3eafa601da373d5c9a823550ab5826d"
     end
   end
 
