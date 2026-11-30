@@ -14,11 +14,16 @@ This document provides context for Claude to continue developing Vaultic.
 
 ---
 
-## Current Status: v2.3.2
+## Current Status: v2.3.3
 
-### Checkpoint: 2026-11-22
+### Checkpoint: 2026-11-29
 
-> v2.3.2 adds `vaultic-agent service install|uninstall|status` for
+> v2.3.3 is a security patch: `sequoia-openpgp` 2.3.0 → 2.5.0 clears seven
+> OpenPGP advisories for `--features gpg` users, and the gating
+> `cargo audit` is back to green (the AVX-512 `curve25519-dalek` advisory
+> is waived as uncompiled on the stable default build) (#82).
+>
+> v2.3.2 added `vaultic-agent service install|uninstall|status` for
 > launchd/systemd login auto-start (#22); refuses non-loopback plain-HTTP
 > AI endpoints so vault metadata isn't leaked in cleartext (#47); documents
 > the session-file at-rest limitation in code (#46, keychain fix tracked in

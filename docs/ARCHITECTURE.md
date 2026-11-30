@@ -202,7 +202,7 @@ in the worker pumps them into tokio mpsc.
 | `benches/vault_ops.rs` | Criterion benchmarks for list / search / get / add / unlock against a 10k-entry vault |
 
 `cargo test --release` runs everything except benches. Total: 540
-tests on the current tree (v2.3.2), up from 435 at v2.2.0 as the MCP
+tests on the current tree (v2.3.3), up from 435 at v2.2.0 as the MCP
 server and the audit-remediation sweep landed.
 
 ## Known seams (for future contributors)

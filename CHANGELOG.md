@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.3] - 2026-11-29
+
+### Security
+
+- **`sequoia-openpgp` 2.3.0 → 2.5.0**
+  ([#82](https://github.com/punitmishra/vaultic/pull/82)) — clears seven
+  OpenPGP advisories (RUSTSEC-2026-0609/0610/0611/0612/0613/0614/0615:
+  ASCII-armor parsing, acceptance of degenerate / low-order keys, s2k
+  parameter limits, UID display). Affects the optional `gpg` feature.
+
+### Internal
+
+- Waived the `curve25519-dalek` AVX-512 scalar-multiplication advisory
+  (RUSTSEC-2026-0620) — the AVX-512/IFMA backend is not compiled on the
+  stable default-target build (serial backend); no upstream fix yet. Keeps
+  the gating `cargo audit` green.
+
 ## [2.3.2] - 2026-11-22
 
 ### Added
@@ -467,7 +484,8 @@ Initial release. Core functionality: vault init/unlock/lock, encrypted
 storage with XChaCha20-Poly1305 + Argon2id, password generation, basic
 add/list/get commands, session management.
 
-[Unreleased]: https://github.com/punitmishra/vaultic/compare/v2.3.2...HEAD
+[Unreleased]: https://github.com/punitmishra/vaultic/compare/v2.3.3...HEAD
+[2.3.3]: https://github.com/punitmishra/vaultic/compare/v2.3.2...v2.3.3
 [2.3.2]: https://github.com/punitmishra/vaultic/compare/v2.3.1...v2.3.2
 [2.3.1]: https://github.com/punitmishra/vaultic/compare/v2.3.0...v2.3.1
 <!-- v2.2.0 shipped on 2026-05-28 but was never git-tagged, so these two
