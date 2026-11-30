@@ -43,4 +43,13 @@ ignore = [
     # untrusted `blob:` URLs. No upstream fix is available yet; re-check on the
     # next `url` release and drop this waiver once patched.
     "RUSTSEC-2026-0592",
+
+    # curve25519-dalek — scalar-multiplication arithmetic bug in the AVX-512
+    # (IFMA) backend. That backend is only compiled when building with the
+    # avx512 target feature / `simd_backend`; Vaultic ships on the stable
+    # toolchain with default target features, so the default serial backend is
+    # used and the vulnerable path is never compiled. No upstream fix is
+    # available; re-check on the next curve25519-dalek release and prefer an
+    # upgrade once one ships.
+    "RUSTSEC-2026-0620",
 ]
