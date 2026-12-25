@@ -74,11 +74,36 @@ pub use storage::{StorageError, VaultStorage};
 /// Library version
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Default vault path
+/// Default vault path.
+///
+/// Thin wrapper over [`resolve_vault_path`] with no CLI override, so the
+/// library default honors the same precedence as the CLI and GUI.
 pub fn default_vault_path() -> std::path::PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".vaultic")
+    resolve_vault_path(None)
+}
+
+/// Resolve the vault directory with strict precedence
+/// **`--vault` CLI > `VAULTIC_VAULT` env > config `default_vault_path` >
+/// `~/.vaultic`**.
+///
+/// This is the single resolver shared by the CLI ([`cli::ui::default_vault_path`]),
+/// the library default ([`default_vault_path`]), and the GUI, so all three
+/// always agree on where the vault lives. The env and file layers are applied
+/// through [`config::VaulticConfig::effective`]; the built-in fallback is
+/// `~/.vaultic`. A malformed config file never bricks path resolution — it
+/// silently falls back to defaults (the `config` subcommand surfaces the parse
+/// error instead).
+pub fn resolve_vault_path(cli_vault: Option<&str>) -> std::path::PathBuf {
+    let overrides = config::CliOverrides {
+        default_vault_path: cli_vault.map(|s| s.to_string()),
+        ..Default::default()
+    };
+    match config::VaulticConfig::effective(&overrides).default_vault_path {
+        Some(p) => std::path::PathBuf::from(p),
+        None => dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".vaultic"),
+    }
 }
 
 /// Application configuration

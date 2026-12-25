@@ -16,7 +16,14 @@ pub fn init(
     if fido2 {
         Output::info("FIDO2 hardware key support enabled");
     }
-    if high_security {
+
+    // KDF hardness: the `--high-security` flag forces the hardened profile;
+    // when it is absent, the effective config's `kdf.profile` (file / env /
+    // default) decides. The flag always wins over config.
+    let cfg = crate::config::VaulticConfig::effective(&crate::config::CliOverrides::default());
+    let use_high_security =
+        high_security || cfg.kdf_profile == crate::config::KdfProfile::HighSecurity;
+    if use_high_security {
         Output::info("Using high-security KDF parameters");
     }
 
@@ -31,17 +38,12 @@ pub fn init(
 
     let vault_path = ctx.vault_path.clone();
 
-    // Create KDF params with generated salt
-    let mut kdf_params = crate::models::KdfParams::default();
-    if high_security {
-        kdf_params.memory_cost = 131072; // 128 MiB
-        kdf_params.time_cost = 4;
-    }
-    // Generate salt
-    let mut salt = vec![0u8; 32];
-    use rand::RngCore;
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    kdf_params.salt = salt.clone();
+    // Create KDF params (each helper generates a fresh random salt).
+    let kdf_params = if use_high_security {
+        crate::crypto::KeyDeriver::generate_high_security_params()
+    } else {
+        crate::crypto::KeyDeriver::generate_params()
+    };
 
     // Derive the master key honoring the stored KDF parameters so the
     // recorded metadata is truthful and `--high-security` is real. This

@@ -362,18 +362,16 @@ pub enum Commands {
 
     /// Open interactive TUI mode
     Tui {
-        /// Color theme: default, dracula, solarized-dark, monochrome
-        #[arg(long, default_value = "default")]
-        theme: String,
+        /// Color theme: default, dracula, solarized-dark, monochrome.
+        /// When omitted, falls back to the configured `theme`, then "default".
+        #[arg(long)]
+        theme: Option<String>,
     },
 
     /// Manage vault configuration
     Config {
-        /// Config key
-        key: Option<String>,
-
-        /// Config value (omit to show current)
-        value: Option<String>,
+        #[command(subcommand)]
+        command: ConfigCommands,
     },
 
     /// Generate shell completions
@@ -426,6 +424,40 @@ pub enum Commands {
         #[command(subcommand)]
         command: TotpCommands,
     },
+}
+
+/// Configuration management subcommands.
+///
+/// Operate on the persistent config file (`vaultic config path` shows its
+/// location). `Get`/`List` report the *effective* value and which layer it
+/// came from (cli / env / file / default); `Set`/`Unset` mutate the file.
+#[derive(Subcommand)]
+pub enum ConfigCommands {
+    /// Show the effective value of a key and its source layer
+    Get {
+        /// Config key (e.g. ollama.url, clipboard.clear_secs, theme)
+        key: String,
+    },
+
+    /// Set a key in the config file (persisted immediately)
+    Set {
+        /// Config key
+        key: String,
+        /// New value
+        value: String,
+    },
+
+    /// Reset a key to its built-in default (removes it from the file)
+    Unset {
+        /// Config key
+        key: String,
+    },
+
+    /// List every config key with its effective value and source
+    List,
+
+    /// Print the path to the config file
+    Path,
 }
 
 /// Batch operation subcommands

@@ -280,7 +280,7 @@ pub fn get(
         };
 
         if copy {
-            copy_to_clipboard(&value, 30)?;
+            copy_to_clipboard(&value, clipboard_clear_secs())?;
         } else {
             println!("{}", value);
         }
@@ -316,7 +316,7 @@ pub fn get(
     // Copy password to clipboard if requested
     if copy {
         if let Some(ref password) = entry.password {
-            copy_to_clipboard(password.expose(), 30)?;
+            copy_to_clipboard(password.expose(), clipboard_clear_secs())?;
         } else {
             Output::warning("No password to copy");
         }
@@ -511,7 +511,7 @@ pub fn search(ctx: &CommandCtx, query: Option<String>) -> Result<(), Box<dyn std
             display_entry(&entry, false);
             if let Some(ref password) = entry.password {
                 if Prompts::confirm("Copy password to clipboard?", true)? {
-                    copy_to_clipboard(password.expose(), 30)?;
+                    copy_to_clipboard(password.expose(), clipboard_clear_secs())?;
                 }
             }
             return Ok(());
@@ -565,7 +565,7 @@ pub fn search(ctx: &CommandCtx, query: Option<String>) -> Result<(), Box<dyn std
 
     if let Some(ref password) = entry.password {
         if Prompts::confirm("Copy password to clipboard?", true)? {
-            copy_to_clipboard(password.expose(), 30)?;
+            copy_to_clipboard(password.expose(), clipboard_clear_secs())?;
         }
     }
 
