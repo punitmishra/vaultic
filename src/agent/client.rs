@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::agent::protocol::{
     read_frame_async, write_frame_async, AgentError, EntrySummary, ErrorCode, Frame, FramingError,
-    Method, PongView, Request, Response, ResponseBody, StatusView, TotpView,
+    Method, MutationResult, PongView, Request, Response, ResponseBody, StatusView, TotpView,
 };
 use crate::models::{SearchFilter, VaultEntry};
 
@@ -143,6 +143,39 @@ impl AgentClient {
     ) -> Result<Vec<EntrySummary>, ClientError> {
         let v = self.call(Method::ListFiltered { filter }).await?;
         serde_json::from_value(v).map_err(|e| ClientError::BadPayload(e.to_string()))
+    }
+
+    /// Add a new entry to the unlocked vault. The daemon validates and
+    /// persists it (stamping timestamps, bumping entry_count) and returns the
+    /// id of the stored entry.
+    pub async fn add_entry(&mut self, entry: VaultEntry) -> Result<Uuid, ClientError> {
+        let v = self.call(Method::AddEntry { entry }).await?;
+        let result: MutationResult =
+            serde_json::from_value(v).map_err(|e| ClientError::BadPayload(e.to_string()))?;
+        Ok(result.id)
+    }
+
+    /// Replace an existing entry (matched by `entry.id`). The daemon is
+    /// server-authoritative on password history. Returns the entry id.
+    pub async fn edit_entry(&mut self, entry: VaultEntry) -> Result<Uuid, ClientError> {
+        let v = self.call(Method::EditEntry { entry }).await?;
+        let result: MutationResult =
+            serde_json::from_value(v).map_err(|e| ClientError::BadPayload(e.to_string()))?;
+        Ok(result.id)
+    }
+
+    /// Delete one entry by id. Errors with an `Agent(NotFound)` if the id is
+    /// absent.
+    pub async fn delete_entry(&mut self, id: Uuid) -> Result<(), ClientError> {
+        let v = self.call(Method::DeleteEntry { id }).await?;
+        let deleted = v.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false);
+        if !deleted {
+            return Err(ClientError::BadPayload(format!(
+                "expected {{\"deleted\": true}}, got {}",
+                v
+            )));
+        }
+        Ok(())
     }
 
     pub async fn shutdown(&mut self) -> Result<(), ClientError> {

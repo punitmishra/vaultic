@@ -18,6 +18,10 @@ use vaultic::crypto::MasterKey;
 use vaultic::models::{EntryType, KdfParams, SensitiveString, VaultEntry};
 use vaultic::storage::VaultStorage;
 
+/// The fixture GitHub entry's original password. Several write-path tests
+/// assert it ends up archived in `password_history` after an edit.
+const FIXTURE_GITHUB_PASSWORD: &str = "hunter2-correct-horse";
+
 const TEST_KEY_BYTES: [u8; 32] = [0x77; 32];
 
 /// One end-to-end fixture: a populated vault on disk, a key to unlock it
@@ -489,5 +493,287 @@ async fn pipelined_requests_on_one_connection() {
         }
     }
     assert!(got_ping && got_status);
+    h.shutdown().await;
+}
+
+// ============ Write-path (AddEntry / EditEntry / DeleteEntry) ============
+
+/// Unlock the harness's vault over `stream`, panicking on any error.
+async fn unlock(h: &DaemonHarness, stream: &mut UnixStream) {
+    expect_result(
+        h.rpc(
+            stream,
+            Method::Unlock {
+                vault_path: h.vault_path.display().to_string(),
+                derived_key_hex: h.derived_key_hex.clone(),
+            },
+        )
+        .await,
+    );
+}
+
+/// Build a password entry with a fresh id for the add/edit/delete tests.
+fn new_password_entry(name: &str, password: &str) -> VaultEntry {
+    let mut entry = VaultEntry::new(name, EntryType::Password);
+    entry.username = Some("user@example.com".to_string());
+    entry.password = Some(SensitiveString::new(password));
+    entry
+}
+
+/// Fetch one entry over the socket and deserialize it back into a `VaultEntry`
+/// so a test can mutate it and send it straight to `EditEntry` — exactly what a
+/// real GUI edit-form round-trip does.
+async fn fetch_entry(h: &DaemonHarness, stream: &mut UnixStream, id: Uuid) -> VaultEntry {
+    let v = expect_result(h.rpc(stream, Method::GetEntry { id }).await);
+    serde_json::from_value(v).expect("deserialize VaultEntry")
+}
+
+async fn status_count(h: &DaemonHarness, stream: &mut UnixStream) -> u64 {
+    let v = expect_result(h.rpc(stream, Method::Status).await);
+    v["entry_count"].as_u64().expect("entry_count")
+}
+
+#[tokio::test]
+async fn add_entry_shows_in_list_and_bumps_count() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let before = status_count(&h, &mut s).await;
+
+    let entry = new_password_entry("GitLab", "s3cr3t-token");
+    let id = entry.id;
+    let res = expect_result(h.rpc(&mut s, Method::AddEntry { entry }).await);
+    assert_eq!(res["id"], serde_json::json!(id));
+
+    let list = expect_result(h.rpc(&mut s, Method::ListSummary).await);
+    let names: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"GitLab"), "new entry missing from list");
+
+    assert_eq!(status_count(&h, &mut s).await, before + 1);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn add_entry_then_get_returns_fields() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let entry = new_password_entry("GitLab", "s3cr3t-token");
+    let id = entry.id;
+    expect_result(h.rpc(&mut s, Method::AddEntry { entry }).await);
+
+    let got = expect_result(h.rpc(&mut s, Method::GetEntry { id }).await);
+    assert_eq!(got["name"], "GitLab");
+    assert_eq!(got["username"], "user@example.com");
+    assert_eq!(got["password"], "s3cr3t-token");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn edit_entry_changing_password_archives_old_into_history() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let id = h.sample_entry_id;
+    let mut entry = fetch_entry(&h, &mut s, id).await;
+    assert!(
+        entry.password_history.is_empty(),
+        "precondition: no history yet"
+    );
+    entry.password = Some(SensitiveString::new("new-rotated-password"));
+    let res = expect_result(h.rpc(&mut s, Method::EditEntry { entry }).await);
+    assert_eq!(res["id"], serde_json::json!(id));
+
+    let after = expect_result(h.rpc(&mut s, Method::GetEntry { id }).await);
+    assert_eq!(after["password"], "new-rotated-password");
+    // Key invariant: the server (not the client) stamped the change time and
+    // archived the OLD password into history.
+    assert!(
+        after["password_changed_at"].is_string(),
+        "password_changed_at should be set"
+    );
+    let history = after["password_history"].as_array().expect("history array");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["password"], FIXTURE_GITHUB_PASSWORD);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn edit_entry_changing_only_name_leaves_history_untouched() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let id = h.sample_entry_id;
+    let mut entry = fetch_entry(&h, &mut s, id).await;
+    entry.name = "GitHub (renamed)".to_string();
+    expect_result(h.rpc(&mut s, Method::EditEntry { entry }).await);
+
+    let after = expect_result(h.rpc(&mut s, Method::GetEntry { id }).await);
+    assert_eq!(after["name"], "GitHub (renamed)");
+    // Password unchanged → no history entry, no password_changed_at stamp.
+    assert!(after["password_history"].as_array().unwrap().is_empty());
+    assert!(after["password_changed_at"].is_null());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_entry_removes_it_and_drops_count() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let before = status_count(&h, &mut s).await;
+    let id = h.sample_entry_id;
+    let res = expect_result(h.rpc(&mut s, Method::DeleteEntry { id }).await);
+    assert_eq!(res["deleted"], true);
+
+    let code = expect_error(h.rpc(&mut s, Method::GetEntry { id }).await);
+    assert_eq!(code, ErrorCode::NotFound);
+    assert_eq!(status_count(&h, &mut s).await, before - 1);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn write_methods_when_locked_error_with_vault_locked() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    // Deliberately NOT unlocked.
+
+    let add = new_password_entry("Locked", "p");
+    assert_eq!(
+        expect_error(h.rpc(&mut s, Method::AddEntry { entry: add }).await),
+        ErrorCode::VaultLocked
+    );
+
+    let edit = new_password_entry("Locked", "p");
+    assert_eq!(
+        expect_error(h.rpc(&mut s, Method::EditEntry { entry: edit }).await),
+        ErrorCode::VaultLocked
+    );
+
+    assert_eq!(
+        expect_error(
+            h.rpc(&mut s, Method::DeleteEntry { id: Uuid::new_v4() })
+                .await
+        ),
+        ErrorCode::VaultLocked
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn edit_and_delete_unknown_id_error_with_not_found() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    // A well-formed entry with an id that isn't in the vault.
+    let ghost = new_password_entry("Ghost", "p");
+    assert_eq!(
+        expect_error(h.rpc(&mut s, Method::EditEntry { entry: ghost }).await),
+        ErrorCode::NotFound
+    );
+
+    assert_eq!(
+        expect_error(
+            h.rpc(&mut s, Method::DeleteEntry { id: Uuid::new_v4() })
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn add_entry_with_invalid_totp_secret_errors_with_bad_request() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let mut entry = VaultEntry::new("Bad TOTP", EntryType::Totp);
+    entry.totp_secret = Some(SensitiveString::new("not@a@valid@secret"));
+    let code = expect_error(h.rpc(&mut s, Method::AddEntry { entry }).await);
+    assert_eq!(code, ErrorCode::BadRequest);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn add_entry_with_empty_name_errors_with_bad_request() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let entry = new_password_entry("   ", "p");
+    let code = expect_error(h.rpc(&mut s, Method::AddEntry { entry }).await);
+    assert_eq!(code, ErrorCode::BadRequest);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn ping_advertises_write_capability() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    let v = expect_result(h.rpc(&mut s, Method::Ping).await);
+    let caps = v["capabilities"].as_array().expect("capabilities array");
+    assert!(
+        caps.iter().any(|c| c == "write"),
+        "daemon should advertise the write capability"
+    );
+    h.shutdown().await;
+}
+
+/// Cross-path invariant: an `EditEntry` over the socket must leave the vault in
+/// exactly the state the local CLI edit path would — same archived history and
+/// same timestamp handling. Open the SAME vault directly with `VaultStorage`
+/// (safe because the daemon holds no sled handle between operations) and assert
+/// the on-disk entry matches.
+#[tokio::test]
+async fn edit_over_socket_matches_cli_write_path_on_disk() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let id = h.sample_entry_id;
+    let entry = fetch_entry(&h, &mut s, id).await;
+    let created_at_before = entry.created_at;
+
+    let mut edited = entry;
+    edited.password = Some(SensitiveString::new("rotated-via-socket"));
+    expect_result(h.rpc(&mut s, Method::EditEntry { entry: edited }).await);
+
+    // Open the vault directly — the daemon does open-storage-per-op, so no
+    // sled lock is held once the RPC above has returned.
+    let key = MasterKey::from_bytes(TEST_KEY_BYTES);
+    let mut storage = VaultStorage::open(&h.vault_path).expect("open vault directly");
+    storage.unlock(&key).expect("unlock directly");
+    let on_disk = storage.get_entry(&id).expect("get").expect("exists");
+
+    // New password persisted.
+    assert_eq!(
+        on_disk.password.as_ref().unwrap().expose(),
+        "rotated-via-socket"
+    );
+    // Old password archived exactly once (CLI edit-path behaviour).
+    assert_eq!(on_disk.password_history.len(), 1);
+    assert_eq!(
+        on_disk.password_history[0].password.expose(),
+        FIXTURE_GITHUB_PASSWORD
+    );
+    // Timestamps: password_changed_at stamped, created_at preserved,
+    // updated_at advanced.
+    assert!(on_disk.password_changed_at.is_some());
+    assert_eq!(on_disk.created_at, created_at_before);
+    assert!(on_disk.updated_at >= on_disk.created_at);
+
+    drop(storage);
     h.shutdown().await;
 }
