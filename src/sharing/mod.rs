@@ -41,11 +41,20 @@ pub enum SharingError {
     #[error("Invalid share data")]
     InvalidShareData,
 
+    #[error("Share payload exceeds the maximum accepted size ({0} bytes); refusing to decode untrusted input of this size")]
+    ShareTooLarge(usize),
+
+    #[error("Entry is too large to encode as a QR code ({0} bytes; QR byte-mode holds at most 2953 bytes). Share it using the link or file form instead.")]
+    ShareTooLargeForQr(usize),
+
     #[error("Not authorized to access this share")]
     NotAuthorized,
 
     #[error("Sender verification failed: share is forged, tampered, or the sender key does not match its fingerprint")]
     SenderVerificationFailed,
+
+    #[error("Unsupported share link version: {0}")]
+    UnsupportedShareVersion(String),
 }
 
 pub type SharingResult<T> = Result<T, SharingError>;
@@ -200,6 +209,16 @@ impl SharingManager {
         Ok(data)
     }
 
+    /// Open a received [`ShareEnvelope`] (the self-contained wire artifact).
+    ///
+    /// Converts the envelope back into a [`SharedSecret`] and delegates to
+    /// [`open_share`](Self::open_share), so the same authorization, expiry, and
+    /// sender-verification path runs unchanged.
+    pub fn open_envelope(&self, envelope: &ShareEnvelope) -> SharingResult<ShareData> {
+        let share = envelope.clone().into_shared_secret();
+        self.open_share(&share)
+    }
+
     /// Verify that `share` was authored by the holder of the private key behind
     /// `share.sender_fingerprint`.
     ///
@@ -321,13 +340,14 @@ impl SharingManager {
         })
     }
 
-    /// Create a shareable link (for one-time shares)
+    /// Create a shareable link carrying a full, self-contained
+    /// [`ShareEnvelope`].
+    ///
+    /// Unlike the former id-only link, this encodes every field a recipient
+    /// needs to verify and decrypt without access to the sender's vault, so
+    /// the payload length now scales with the entry size.
     pub fn create_share_link(&self, share: &SharedSecret) -> String {
-        let encoded = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            share.id.as_bytes(),
-        );
-        format!("vaultic://share/{}", encoded)
+        ShareEnvelope::from_shared_secret(share).to_link()
     }
 
     /// Generate a QR code for sharing
@@ -337,7 +357,14 @@ impl SharingManager {
         use qrcode::QrCode;
 
         let link = self.create_share_link(share);
-        let code = QrCode::new(link.as_bytes()).map_err(|_| SharingError::InvalidShareData)?;
+        // The envelope link scales with the entry size, and QR byte-mode caps
+        // at 2953 bytes. Surface an oversize entry as a clear, typed error that
+        // points the user at the link/file transport rather than a generic
+        // "invalid share data".
+        let code = QrCode::new(link.as_bytes()).map_err(|e| match e {
+            qrcode::types::QrError::DataTooLong => SharingError::ShareTooLargeForQr(link.len()),
+            _ => SharingError::InvalidShareData,
+        })?;
 
         let image = code.render::<Luma<u8>>().build();
 
@@ -395,6 +422,197 @@ pub struct ShareData {
     pub totp_secret: Option<String>,
     pub shared_at: DateTime<Utc>,
     pub sender_name: String,
+}
+
+/// Wire-format version tag embedded in [`ShareEnvelope`] links.
+///
+/// bincode is not self-describing, so this version is pinned from day one; an
+/// unknown version is rejected by [`ShareEnvelope::from_link`] rather than
+/// mis-decoded.
+const SHARE_WIRE_VERSION: &str = "v1";
+
+/// URL scheme + path prefix (without the version segment) for share links.
+const SHARE_LINK_PREFIX: &str = "vaultic://share/";
+
+/// Magic prefix identifying the file-transport bytes form of a
+/// [`ShareEnvelope`]. Unlike the link form (which carries its version in the
+/// URL path), the raw bytes form is self-describing via this magic plus a
+/// trailing version byte.
+const SHARE_BYTES_MAGIC: &[u8] = b"VSHR";
+
+/// Numeric wire version for the bytes form. Bumped in lock-step with
+/// [`SHARE_WIRE_VERSION`]; an unknown value is rejected rather than mis-decoded.
+const SHARE_BYTES_VERSION: u8 = 1;
+
+/// Upper bound (bytes) on a serialized [`ShareEnvelope`] accepted from
+/// untrusted input. 512 KiB is generous for a single entry — long notes, an
+/// SSH key, many custom fields — yet bounds attacker-controlled allocation.
+///
+/// Both receive-parsing paths ([`ShareEnvelope::from_link`] and
+/// [`ShareEnvelope::from_bytes`]) enforce this as an up-front cap *and* pass a
+/// size-limited bincode configuration to the decoder, so a crafted payload
+/// with a huge declared length prefix returns a typed error instead of
+/// triggering an unbounded `Vec` pre-allocation / process abort.
+const MAX_ENVELOPE_BYTES: usize = 512 * 1024;
+
+/// Decode a [`ShareEnvelope`] from untrusted bincode bytes using a
+/// size-limited configuration.
+///
+/// An oversized declared length prefix makes bincode return a typed
+/// `LimitExceeded` decode error (mapped to [`SharingError::Decode`]) before it
+/// allocates, so this never panics or aborts on malicious input. An up-front
+/// length cap short-circuits clearly oversized buffers with
+/// [`SharingError::ShareTooLarge`].
+fn decode_envelope_bounded(bytes: &[u8]) -> SharingResult<ShareEnvelope> {
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(SharingError::ShareTooLarge(bytes.len()));
+    }
+    let config = bincode::config::legacy().with_limit::<MAX_ENVELOPE_BYTES>();
+    let (envelope, _) = bincode::serde::decode_from_slice(bytes, config)?;
+    Ok(envelope)
+}
+
+/// A fully self-contained, transportable share artifact.
+///
+/// This is a FRESH struct rather than [`SharedSecret`] precisely because
+/// `SharedSecret`'s three authentication fields (`sender_signing_key`,
+/// `sender_exchange_key`, `signature`) are `#[serde(skip)]` and would be
+/// dropped on the wire — a recipient could then neither verify nor decrypt
+/// from the link alone. Every field here is serialized, so an envelope is
+/// sufficient on its own, with no access to the sender's vault.
+///
+/// The field order below is part of the wire contract: bincode's legacy
+/// configuration encodes fields positionally, so fields must not be reordered
+/// or removed without bumping [`SHARE_WIRE_VERSION`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareEnvelope {
+    pub entry_id: Uuid,
+    pub encrypted_data: Vec<u8>,
+    /// Ephemeral X25519 public key from the sender's DH exchange.
+    pub encrypted_key: Vec<u8>,
+    pub sender_fingerprint: String,
+    pub recipient_fingerprint: String,
+    pub sender_signing_key: Vec<u8>,
+    pub sender_exchange_key: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl ShareEnvelope {
+    /// Build an envelope from a freshly created [`SharedSecret`], copying the
+    /// authentication material that `SharedSecret` would otherwise drop on the
+    /// wire.
+    pub fn from_shared_secret(share: &SharedSecret) -> Self {
+        Self {
+            entry_id: share.entry_id,
+            encrypted_data: share.encrypted_data.clone(),
+            encrypted_key: share.encrypted_key.clone(),
+            sender_fingerprint: share.sender_fingerprint.clone(),
+            recipient_fingerprint: share.recipient_fingerprint.clone(),
+            sender_signing_key: share.sender_signing_key.clone(),
+            sender_exchange_key: share.sender_exchange_key.clone(),
+            signature: share.signature.clone(),
+            expires_at: share.expires_at,
+        }
+    }
+
+    /// Reconstitute a [`SharedSecret`] for the receive path.
+    ///
+    /// Receive-side counters are moot, so a fresh `id`/`created_at` are
+    /// assigned and `access_count = 0`, `max_access_count = None`,
+    /// `one_time = false`. All verification/decryption inputs are carried
+    /// faithfully.
+    pub fn into_shared_secret(self) -> SharedSecret {
+        SharedSecret {
+            id: Uuid::new_v4(),
+            entry_id: self.entry_id,
+            encrypted_data: self.encrypted_data,
+            encrypted_key: self.encrypted_key,
+            sender_fingerprint: self.sender_fingerprint,
+            recipient_fingerprint: self.recipient_fingerprint,
+            sender_signing_key: self.sender_signing_key,
+            sender_exchange_key: self.sender_exchange_key,
+            signature: self.signature,
+            created_at: Utc::now(),
+            expires_at: self.expires_at,
+            one_time: false,
+            access_count: 0,
+            max_access_count: None,
+        }
+    }
+
+    /// Serialize to the versioned bytes form (for file transport):
+    /// `SHARE_BYTES_MAGIC ‖ SHARE_BYTES_VERSION ‖ bincode(envelope)`.
+    ///
+    /// The magic + version make the bytes form self-describing, mirroring the
+    /// version segment the link form carries in its URL path, so a future
+    /// format change is rejected rather than mis-decoded.
+    pub fn to_bytes(&self) -> SharingResult<Vec<u8>> {
+        let payload = encode(self)?;
+        let mut out = Vec::with_capacity(SHARE_BYTES_MAGIC.len() + 1 + payload.len());
+        out.extend_from_slice(SHARE_BYTES_MAGIC);
+        out.push(SHARE_BYTES_VERSION);
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    /// Deserialize from the versioned bytes form (for file transport).
+    ///
+    /// Processes fully attacker-controlled input: rejects a missing magic, an
+    /// unknown version, an oversized buffer, or a malformed/huge-length payload
+    /// with a typed [`SharingError`] — never panics or aborts.
+    pub fn from_bytes(bytes: &[u8]) -> SharingResult<Self> {
+        // Defensive up-front cap before any framing/decoding work.
+        if bytes.len() > MAX_ENVELOPE_BYTES {
+            return Err(SharingError::ShareTooLarge(bytes.len()));
+        }
+        let rest = bytes
+            .strip_prefix(SHARE_BYTES_MAGIC)
+            .ok_or(SharingError::InvalidShareData)?;
+        let (version, payload) = rest.split_first().ok_or(SharingError::InvalidShareData)?;
+        if *version != SHARE_BYTES_VERSION {
+            return Err(SharingError::UnsupportedShareVersion(version.to_string()));
+        }
+        decode_envelope_bounded(payload)
+    }
+
+    /// Encode as a versioned `vaultic://share/v1/<b64>` link.
+    ///
+    /// Encoding an in-memory struct through bincode's legacy (unbounded)
+    /// configuration cannot fail, so this returns a plain `String`.
+    pub fn to_link(&self) -> String {
+        let bytes = encode(self).expect("ShareEnvelope bincode encoding is infallible");
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes);
+        format!("{}{}/{}", SHARE_LINK_PREFIX, SHARE_WIRE_VERSION, encoded)
+    }
+
+    /// Decode a `vaultic://share/v1/<b64>` link.
+    ///
+    /// Rejects a missing scheme, a missing/unknown version, or an undecodable
+    /// payload with a typed [`SharingError`] — never panics.
+    pub fn from_link(link: &str) -> SharingResult<Self> {
+        let rest = link
+            .strip_prefix(SHARE_LINK_PREFIX)
+            .ok_or(SharingError::InvalidShareData)?;
+        let (version, payload) = rest.split_once('/').ok_or(SharingError::InvalidShareData)?;
+        if version != SHARE_WIRE_VERSION {
+            return Err(SharingError::UnsupportedShareVersion(version.to_string()));
+        }
+        // Cap the encoded payload before base64 expansion. The decoded bytes
+        // are bounded again inside `decode_envelope_bounded`, which also passes
+        // a size-limited bincode configuration so a crafted huge-length prefix
+        // cannot trigger an unbounded allocation.
+        if payload.len() > MAX_ENVELOPE_BYTES {
+            return Err(SharingError::ShareTooLarge(payload.len()));
+        }
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
+                .map_err(|_| SharingError::InvalidShareData)?;
+        // The link form carries a raw bincode payload (no bytes-form magic),
+        // so decode it directly through the bounded decoder.
+        decode_envelope_bounded(&bytes)
+    }
 }
 
 /// Exported identity format
@@ -616,6 +834,190 @@ mod tests {
         assert!(matches!(
             bob.open_share(&share),
             Err(SharingError::SenderVerificationFailed)
+        ));
+    }
+
+    /// Build Alice/Bob managers and an Alice→Bob share of a feature-rich entry.
+    fn envelope_fixture() -> (SharingManager, SharingManager, ShareEnvelope) {
+        let alice = SharingManager::new(IdentityKeyPair::generate(), "Alice".to_string());
+        let bob = SharingManager::new(IdentityKeyPair::generate(), "Bob".to_string());
+
+        let mut entry = VaultEntry::new("GitHub", EntryType::Password)
+            .with_username("alice@github.com")
+            .with_password("super_secret_password");
+        entry.totp_secret = Some(crate::models::SensitiveString::new("JBSWY3DPEHPK3PXP"));
+        entry.custom_fields.push(crate::models::CustomField {
+            name: "recovery".to_string(),
+            value: crate::models::SensitiveString::new("abc-123"),
+            is_hidden: true,
+        });
+
+        let share = alice
+            .create_share(&entry, bob.own_identity(), false, Some(24), None)
+            .unwrap();
+        let envelope = ShareEnvelope::from_shared_secret(&share);
+        (alice, bob, envelope)
+    }
+
+    #[test]
+    fn test_envelope_roundtrip_via_link_across_independent_managers() {
+        let (_alice, bob, envelope) = envelope_fixture();
+
+        // The three auth fields must survive the wire round-trip (they do NOT
+        // on a raw SharedSecret, which #[serde(skip)]s them).
+        assert_eq!(envelope.sender_signing_key.len(), 32);
+        assert_eq!(envelope.sender_exchange_key.len(), 32);
+        assert_eq!(envelope.signature.len(), 64);
+
+        let link = envelope.to_link();
+        assert!(link.starts_with("vaultic://share/v1/"));
+
+        // A completely separate manager (only Bob's keypair) reconstructs the
+        // envelope from the link alone, with no shared storage.
+        let recovered = ShareEnvelope::from_link(&link).unwrap();
+        assert_eq!(recovered.sender_signing_key, envelope.sender_signing_key);
+        assert_eq!(recovered.sender_exchange_key, envelope.sender_exchange_key);
+        assert_eq!(recovered.signature, envelope.signature);
+
+        let data = bob.open_envelope(&recovered).unwrap();
+        assert_eq!(data.name, "GitHub");
+        assert_eq!(data.username, Some("alice@github.com".to_string()));
+        assert_eq!(data.password, Some("super_secret_password".to_string()));
+        assert_eq!(data.totp_secret, Some("JBSWY3DPEHPK3PXP".to_string()));
+        assert_eq!(
+            data.custom_fields,
+            vec![("recovery".to_string(), "abc-123".to_string(), true)]
+        );
+        assert_eq!(data.sender_name, "Alice");
+    }
+
+    #[test]
+    fn test_envelope_roundtrip_via_bytes() {
+        let (_alice, bob, envelope) = envelope_fixture();
+
+        let bytes = envelope.to_bytes().unwrap();
+        let recovered = ShareEnvelope::from_bytes(&bytes).unwrap();
+
+        let data = bob.open_envelope(&recovered).unwrap();
+        assert_eq!(data.password, Some("super_secret_password".to_string()));
+        assert_eq!(data.sender_name, "Alice");
+    }
+
+    #[test]
+    fn test_from_link_rejects_unknown_version_and_garbage() {
+        let (_alice, _bob, envelope) = envelope_fixture();
+        let link = envelope.to_link();
+
+        // Same payload, bumped version → typed error, no panic.
+        let v2 = link.replacen("/v1/", "/v2/", 1);
+        assert!(matches!(
+            ShareEnvelope::from_link(&v2),
+            Err(SharingError::UnsupportedShareVersion(v)) if v == "v2"
+        ));
+
+        // Missing scheme / malformed → typed error, no panic.
+        assert!(matches!(
+            ShareEnvelope::from_link("not-a-vaultic-link"),
+            Err(SharingError::InvalidShareData)
+        ));
+        assert!(matches!(
+            ShareEnvelope::from_link("vaultic://share/v1/!!!not-base64!!!"),
+            Err(SharingError::InvalidShareData)
+        ));
+    }
+
+    #[test]
+    fn test_envelope_tampered_ciphertext_rejected() {
+        let (_alice, bob, mut envelope) = envelope_fixture();
+
+        // Tamper with the ciphertext: the signed transcript no longer matches,
+        // so open_envelope rejects it via the existing verify_sender path.
+        envelope.encrypted_data[0] ^= 0xFF;
+
+        assert!(matches!(
+            bob.open_envelope(&envelope),
+            Err(SharingError::SenderVerificationFailed)
+        ));
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_huge_length_prefix_without_panic() {
+        // Craft a well-framed bytes payload whose very first bincode length
+        // prefix (the Uuid, encoded as a length-prefixed byte sequence under
+        // the legacy fixint config) claims u64::MAX bytes. Without a bounded
+        // decode this provokes an unbounded Vec pre-allocation / abort; the
+        // size-limited decoder must instead return a typed Err.
+        let mut malicious = Vec::new();
+        malicious.extend_from_slice(SHARE_BYTES_MAGIC);
+        malicious.push(SHARE_BYTES_VERSION);
+        malicious.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let result = ShareEnvelope::from_bytes(&malicious);
+        assert!(result.is_err(), "huge-length payload must be rejected");
+        assert!(!matches!(
+            result,
+            Err(SharingError::UnsupportedShareVersion(_))
+        ));
+    }
+
+    #[test]
+    fn test_from_link_rejects_huge_length_prefix_without_panic() {
+        // Same attack delivered through the link form: raw bincode payload
+        // (no bytes-form magic) with a gigantic leading length prefix.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&u64::MAX.to_le_bytes());
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &raw);
+        let link = format!("{}{}/{}", SHARE_LINK_PREFIX, SHARE_WIRE_VERSION, encoded);
+
+        let result = ShareEnvelope::from_link(&link);
+        assert!(result.is_err(), "huge-length link payload must be rejected");
+    }
+
+    #[test]
+    fn test_oversize_input_rejected_up_front() {
+        // An input larger than MAX_ENVELOPE_BYTES is refused before decoding,
+        // via both receive paths.
+        let big = vec![0u8; MAX_ENVELOPE_BYTES + 1];
+        assert!(matches!(
+            ShareEnvelope::from_bytes(&big),
+            Err(SharingError::ShareTooLarge(n)) if n == MAX_ENVELOPE_BYTES + 1
+        ));
+
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &big);
+        let link = format!("{}{}/{}", SHARE_LINK_PREFIX, SHARE_WIRE_VERSION, encoded);
+        assert!(matches!(
+            ShareEnvelope::from_link(&link),
+            Err(SharingError::ShareTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_bad_magic_and_unknown_version() {
+        let (_alice, _bob, envelope) = envelope_fixture();
+        let good = envelope.to_bytes().unwrap();
+
+        // Missing / wrong magic → typed error, no panic.
+        let mut no_magic = good.clone();
+        no_magic[0] ^= 0xFF;
+        assert!(matches!(
+            ShareEnvelope::from_bytes(&no_magic),
+            Err(SharingError::InvalidShareData)
+        ));
+
+        // Known magic but an unknown version byte → typed version error.
+        let mut bad_version = good.clone();
+        bad_version[SHARE_BYTES_MAGIC.len()] = 0xFE;
+        assert!(matches!(
+            ShareEnvelope::from_bytes(&bad_version),
+            Err(SharingError::UnsupportedShareVersion(_))
+        ));
+
+        // Empty input (no magic, no version) → typed error, no panic.
+        assert!(matches!(
+            ShareEnvelope::from_bytes(&[]),
+            Err(SharingError::InvalidShareData)
         ));
     }
 }
