@@ -1,19 +1,33 @@
 //! Integration tests for Vaultic
 //!
-//! These tests verify end-to-end functionality of the password manager.
+//! This file mixes two kinds of tests:
+//!
+//! * **Fast unit-style storage tests** that use [`create_test_vault`], which
+//!   FABRICATES the master key with `MasterKey::from_bytes([42u8; 32])` and so
+//!   deliberately bypasses Argon2id. They exercise the storage CRUD/search
+//!   layer quickly but prove nothing about the real password->key path.
+//! * **Genuine KDF integration tests** (see the `real_kdf` module at the bottom)
+//!   that drive the full `password -> Argon2id -> MasterKey -> create/unlock`
+//!   path with no `from_bytes` shortcut, including wrong-password rejection and
+//!   the legacy-KDF fallback + self-heal invariant.
 
 use tempfile::tempdir;
 use vaultic::crypto::{MasterKey, PasswordAnalyzer, PasswordGenerator};
 use vaultic::models::{EntryType, PasswordStrength, SensitiveString, VaultEntry};
 use vaultic::storage::VaultStorage;
 
-/// Create a temporary vault for testing
+/// Create a temporary vault with a FABRICATED (non-derived) master key.
+///
+/// This is a fast unit-style helper, NOT an integration helper: the key is
+/// `MasterKey::from_bytes([42u8; 32])`, so Argon2id never runs. Tests built on
+/// it validate the storage layer (CRUD, search, TOTP persistence) cheaply. The
+/// real password->key->vault path is covered by the `real_kdf` module below.
 fn create_test_vault() -> (tempfile::TempDir, VaultStorage, MasterKey) {
     // Each call creates a unique temp directory
     let temp_dir = tempdir().expect("Failed to create temp dir");
     let vault_path = temp_dir.path().join("vault");
 
-    // Create a test master key
+    // Fabricated test master key — intentionally bypasses the KDF.
     let master_key = MasterKey::from_bytes([42u8; 32]);
 
     // Create the vault
@@ -759,4 +773,217 @@ fn test_totp_qr_scan_roundtrip() {
         original.generate_at(1000000).unwrap(),
         scanned.generate_at(1000000).unwrap()
     );
+}
+
+// ============================================================================
+// Genuine KDF integration tests (TH5)
+//
+// Unlike the fabricated-key helper above, every test in this module drives the
+// real path: password bytes -> Argon2id (KeyDeriver::derive_from_password) ->
+// MasterKey -> VaultStorage::create/unlock_with_password_ext. No from_bytes
+// shortcut is used. Changing the Argon2 algorithm/version/params in
+// derive_from_password without a migration would break the roundtrip assertion
+// (the reopened vault would no longer decrypt), so these also lock the KDF
+// contract in place.
+// ============================================================================
+mod real_kdf {
+    use super::*;
+    use std::path::PathBuf;
+    use vaultic::crypto::KeyDeriver;
+    use vaultic::models::KdfParams;
+
+    /// Argon2id parameters reduced to the minimum cost for fast tests.
+    ///
+    /// Deliberate test tradeoff: a real random salt is kept (so the derive is
+    /// genuine), but memory/time are floored so each hash is milliseconds. One
+    /// test (`real_kdf_default_cost_roundtrip`) uses full default cost as a
+    /// realism check.
+    fn fast_params() -> KdfParams {
+        let mut p = KeyDeriver::generate_params();
+        p.memory_cost = 8; // KiB — Argon2 minimum is 8 * parallelism
+        p.time_cost = 1;
+        p.parallelism = 1;
+        p
+    }
+
+    /// Create a real vault: derive the key from `password` via Argon2id, create
+    /// the vault with `params`, add the given entries, then drop the handle and
+    /// return the on-disk path plus the derived key. The returned `TempDir`
+    /// must be kept alive for the vault to exist.
+    fn create_real_vault(
+        password: &[u8],
+        params: KdfParams,
+        entries: &[VaultEntry],
+    ) -> (tempfile::TempDir, PathBuf, MasterKey) {
+        let temp_dir = tempdir().expect("temp dir");
+        let vault_path = temp_dir.path().join("vault");
+
+        // Real derivation — NO MasterKey::from_bytes shortcut.
+        let key = KeyDeriver::derive_from_password(password, &params).expect("derive key");
+
+        {
+            let mut storage = VaultStorage::create(
+                &vault_path,
+                "Real KDF Vault",
+                &key,
+                params,
+                "real-fingerprint".to_string(),
+            )
+            .expect("create vault");
+            storage.unlock(&key).expect("unlock");
+            for e in entries {
+                storage.add_entry(e).expect("add entry");
+            }
+            // Drop the handle so the vault can be reopened as a fresh process.
+        }
+
+        (temp_dir, vault_path, key)
+    }
+
+    #[test]
+    fn real_kdf_roundtrip() {
+        let password = b"correct horse battery staple";
+        let entry = VaultEntry::new("GitHub", EntryType::Password)
+            .with_username("octocat")
+            .with_password("s3cr3t-value");
+        let entry_id = entry.id;
+
+        let (_temp, vault_path, _key) =
+            create_real_vault(password, fast_params(), std::slice::from_ref(&entry));
+
+        // Reopen and unlock purely from the password via the real KDF path.
+        let mut storage = VaultStorage::open(&vault_path).expect("reopen");
+        let (_derived, used_legacy) = storage
+            .unlock_with_password_ext(password)
+            .expect("unlock with password");
+        assert!(!used_legacy, "a fresh vault must unlock on the honest path");
+
+        let got = storage
+            .get_entry(&entry_id)
+            .expect("get entry")
+            .expect("entry present");
+        assert_eq!(got.name, "GitHub");
+        assert_eq!(got.username.as_deref(), Some("octocat"));
+        assert_eq!(got.password.as_ref().unwrap().expose(), "s3cr3t-value");
+    }
+
+    #[test]
+    fn real_kdf_default_cost_roundtrip() {
+        // Realism check at the real default Argon2id cost (64 MiB / t3 / p4).
+        let password = b"a-realistic-master-password-1!";
+        let entry = VaultEntry::new("Bank", EntryType::Password).with_password("vault-money");
+        let entry_id = entry.id;
+
+        let (_temp, vault_path, _key) = create_real_vault(
+            password,
+            KeyDeriver::generate_params(),
+            std::slice::from_ref(&entry),
+        );
+
+        let mut storage = VaultStorage::open(&vault_path).expect("reopen");
+        let (_derived, used_legacy) = storage
+            .unlock_with_password_ext(password)
+            .expect("unlock with password");
+        assert!(!used_legacy);
+
+        let got = storage.get_entry(&entry_id).unwrap().unwrap();
+        assert_eq!(got.password.as_ref().unwrap().expose(), "vault-money");
+    }
+
+    #[test]
+    fn real_kdf_wrong_password_rejected() {
+        let password = b"the-right-password";
+        let entry = VaultEntry::new("Email", EntryType::Password).with_password("pw");
+        let (_temp, vault_path, _key) =
+            create_real_vault(password, fast_params(), std::slice::from_ref(&entry));
+
+        let mut storage = VaultStorage::open(&vault_path).expect("reopen");
+        // A wrong password fails BOTH the honest derive and the legacy
+        // fallback, so unlock must surface an error, not open the vault.
+        let result = storage.unlock_with_password_ext(b"the-WRONG-password");
+        assert!(
+            result.is_err(),
+            "wrong password must be rejected by the real derive path, got Ok"
+        );
+        assert!(!storage.is_unlocked(), "vault must remain locked");
+    }
+
+    #[test]
+    fn real_kdf_legacy_fallback_then_heal() {
+        // Simulate a pre-2.3 vault: the on-disk kdf_params.json records honest
+        // (non-default) parameters, but the master key was actually produced by
+        // the legacy `Argon2::default()` derivation that ignored them. So the
+        // honest derive over the recorded params yields the WRONG key and only
+        // the legacy fallback unlocks.
+        let password = b"legacy-vault-password";
+        let temp_dir = tempdir().expect("temp dir");
+        let vault_path = temp_dir.path().join("vault");
+
+        // Honest (recorded) params deliberately differ from Argon2::default so
+        // the honest derive cannot reproduce the legacy key.
+        let lying_params = fast_params();
+
+        // The key the legacy vault was really built with — reuse the library's
+        // own legacy derivation rather than hand-rolling bytes.
+        let legacy_key =
+            KeyDeriver::derive_legacy_default(password, &lying_params.salt).expect("legacy derive");
+
+        let entry = VaultEntry::new("Legacy", EntryType::Password).with_password("old-secret");
+        let entry_id = entry.id;
+        {
+            let mut storage = VaultStorage::create(
+                &vault_path,
+                "Legacy Vault",
+                &legacy_key,
+                lying_params.clone(),
+                "legacy-fingerprint".to_string(),
+            )
+            .expect("create legacy vault");
+            storage.unlock(&legacy_key).expect("unlock");
+            storage.add_entry(&entry).expect("add entry");
+        }
+
+        // First unlock: honest derive fails, legacy fallback succeeds -> true.
+        {
+            let mut storage = VaultStorage::open(&vault_path).expect("reopen");
+            let (recovered, used_legacy) = storage
+                .unlock_with_password_ext(password)
+                .expect("legacy fallback unlock");
+            assert!(
+                used_legacy,
+                "legacy vault must unlock via the fallback path"
+            );
+            assert_eq!(
+                recovered.as_bytes(),
+                legacy_key.as_bytes(),
+                "fallback must recover the exact legacy key"
+            );
+            // Verify the entry really decrypts under the recovered key.
+            let got = storage.get_entry(&entry_id).unwrap().unwrap();
+            assert_eq!(got.password.as_ref().unwrap().expose(), "old-secret");
+
+            // Self-heal: rewrite kdf_params.json to the TRUE default params.
+            storage.heal_legacy_kdf_params().expect("heal");
+        }
+
+        // Second unlock after heal: now the honest single derivation reproduces
+        // the legacy key (via_honest == via_legacy), so used_legacy is false.
+        {
+            let mut storage = VaultStorage::open(&vault_path).expect("reopen healed");
+            let (recovered, used_legacy) = storage
+                .unlock_with_password_ext(password)
+                .expect("post-heal unlock");
+            assert!(
+                !used_legacy,
+                "after heal the vault must unlock on the honest single-derivation path"
+            );
+            assert_eq!(
+                recovered.as_bytes(),
+                legacy_key.as_bytes(),
+                "post-heal honest derivation must reproduce the legacy key (no re-encryption)"
+            );
+            let got = storage.get_entry(&entry_id).unwrap().unwrap();
+            assert_eq!(got.password.as_ref().unwrap().expose(), "old-secret");
+        }
+    }
 }
