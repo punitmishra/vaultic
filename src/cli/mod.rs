@@ -2949,7 +2949,10 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
-                let password = entry.password.as_ref().unwrap().expose();
+                let Some(pw) = entry.password.as_ref() else {
+                    continue;
+                };
+                let password = pw.expose();
 
                 // Check password strength
                 let strength = crate::crypto::PasswordAnalyzer::strength(password);
@@ -3512,8 +3515,10 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .iter()
                         .filter(|e| e.url.is_some() && e.username.is_some() && e.password.is_some())
                         .find(|e| {
-                            let entry_url = e.url.as_ref().unwrap().to_lowercase();
-                            entry_url.contains(&host.to_lowercase())
+                            e.url
+                                .as_deref()
+                                .map(str::to_lowercase)
+                                .is_some_and(|u| u.contains(&host.to_lowercase()))
                         });
 
                     if let Some(entry) = matching_entry {
@@ -4800,6 +4805,47 @@ function vf {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    // Mirrors the exact filter+find selection used by `credential get`
+    // (CredentialCommands::Get). Kept in sync so the regression test below
+    // guards the non-panicking url matching against a mixed entry set.
+    fn credential_get_select<'a>(entries: &'a [VaultEntry], host: &str) -> Option<&'a VaultEntry> {
+        entries
+            .iter()
+            .filter(|e| e.url.is_some() && e.username.is_some() && e.password.is_some())
+            .find(|e| {
+                e.url
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .is_some_and(|u| u.contains(&host.to_lowercase()))
+            })
+    }
+
+    #[test]
+    fn test_credential_get_mixed_url_no_panic() {
+        // One entry with url = None (must not panic the matcher) and one with a
+        // url that matches the host. The matcher must skip the None entry and
+        // select the matching one.
+        let entries = vec![
+            VaultEntry::new("NoUrl", EntryType::Password)
+                .with_username("alice")
+                .with_password("pw-none"),
+            VaultEntry::new("GitHub", EntryType::Password)
+                .with_username("bob")
+                .with_password("pw-github")
+                .with_url("https://github.com/login"),
+        ];
+
+        let selected = credential_get_select(&entries, "github.com");
+        assert!(selected.is_some(), "expected a match for github.com");
+        let selected = selected.unwrap();
+        assert_eq!(selected.name, "GitHub");
+        assert_eq!(selected.username.as_deref(), Some("bob"));
+
+        // A host with no matching url yields None (and still no panic on the
+        // url = None entry).
+        assert!(credential_get_select(&entries, "example.org").is_none());
+    }
 
     #[test]
     fn test_entry_row_conversion() {
