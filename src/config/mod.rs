@@ -141,9 +141,11 @@ pub const VALID_THEMES: &[&str] = &["default", "dracula", "solarized-dark", "mon
 ///
 /// `#[serde(default)]` means any omitted field falls back to its documented
 /// default, so a partial or empty file is always valid and round-trips the
-/// built-in defaults.
+/// built-in defaults. `#[serde(deny_unknown_fields)]` means an unknown or
+/// typo'd key (e.g. `ollama_urll`) is a hard parse error rather than being
+/// silently ignored — a typo never silently reverts to a default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct VaulticConfig {
     /// Ollama endpoint URL. Default: `http://localhost:11434`.
     pub ollama_url: String,
@@ -250,19 +252,27 @@ impl VaulticConfig {
             key: "<serialize>".to_string(),
             message: e.to_string(),
         })?;
-        std::fs::write(path, text).map_err(|source| ConfigError::Io {
+
+        // Create the file with mode 0600 from the start on Unix, so it is never
+        // briefly world-readable (writing first and chmod-ing afterward leaves a
+        // window where the default umask makes it group/world-readable).
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path).map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(path, perms).map_err(|source| ConfigError::Io {
+        file.write_all(text.as_bytes())
+            .map_err(|source| ConfigError::Io {
                 path: path.to_path_buf(),
                 source,
             })?;
-        }
         Ok(())
     }
 
@@ -278,8 +288,10 @@ impl VaulticConfig {
     /// `VAULTIC_VAULT`.
     ///
     /// An unparseable env var (e.g. a non-numeric clipboard delay or unknown
-    /// KDF profile) is ignored rather than fatal, so a stray shell export never
-    /// bricks the tool; CLI overrides, which are validated at parse time, are
+    /// KDF profile) does not abort — the previous value is kept so a stray shell
+    /// export never bricks the tool — but a one-line warning naming the
+    /// offending variable is printed to stderr so the bad value is not silently
+    /// dropped. CLI overrides, which are validated at parse time, are
     /// authoritative.
     pub fn effective(cli: &CliOverrides) -> Self {
         let base = Self::resolve().unwrap_or_default();
@@ -304,13 +316,21 @@ impl VaulticConfig {
             }
         }
         if let Ok(v) = std::env::var("VAULTIC_CLIPBOARD_CLEAR_SECS") {
-            if let Ok(n) = v.parse::<u64>() {
-                cfg.clipboard_clear_secs = n;
+            match v.parse::<u64>() {
+                Ok(n) => cfg.clipboard_clear_secs = n,
+                Err(_) => eprintln!(
+                    "vaultic: warning: ignoring VAULTIC_CLIPBOARD_CLEAR_SECS={v:?} \
+                     (expected a non-negative integer); keeping previous value"
+                ),
             }
         }
         if let Ok(v) = std::env::var("VAULTIC_KDF_PROFILE") {
-            if let Some(p) = KdfProfile::parse(&v) {
-                cfg.kdf_profile = p;
+            match KdfProfile::parse(&v) {
+                Some(p) => cfg.kdf_profile = p,
+                None => eprintln!(
+                    "vaultic: warning: ignoring VAULTIC_KDF_PROFILE={v:?} \
+                     (expected one of: standard, high_security); keeping previous value"
+                ),
             }
         }
         if let Ok(v) = std::env::var("VAULTIC_THEME") {
@@ -520,6 +540,20 @@ mod tests {
     }
 
     #[test]
+    fn unknown_toml_key_is_parse_error() {
+        // A typo'd/unknown key must be a hard parse error, never silently
+        // ignored (acceptance: "unknown keys ... error (never silent default)").
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "ollama_urll = \"http://typo:1\"\n").unwrap();
+        let err = VaulticConfig::load_from(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }));
+
+        // The same key direct through the parser is also rejected.
+        assert!(toml::from_str::<VaulticConfig>("ollama_urll = \"x\"\n").is_err());
+    }
+
+    #[test]
     fn save_creates_parent_and_is_0600() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("config.toml");
@@ -587,6 +621,25 @@ mod tests {
         assert_eq!(eff.kdf_profile, KdfProfile::HighSecurity);
         assert_eq!(eff.theme, "monochrome");
         assert_eq!(eff.default_vault_path, Some("/opt/vault".to_string()));
+    }
+
+    #[test]
+    fn bad_env_value_is_ignored_and_keeps_prior_value() {
+        // An unparseable env var warns on stderr (not asserted here) but must
+        // not abort and must leave the base value intact.
+        let _lock = ENV_LOCK.lock().unwrap();
+        clear_all_env();
+        let mut env = EnvGuard::new();
+        env.set("VAULTIC_CLIPBOARD_CLEAR_SECS", "soon");
+        env.set("VAULTIC_KDF_PROFILE", "paranoid");
+        let base = VaulticConfig {
+            clipboard_clear_secs: 7,
+            kdf_profile: KdfProfile::HighSecurity,
+            ..Default::default()
+        };
+        let eff = VaulticConfig::effective_from(base, &CliOverrides::default());
+        assert_eq!(eff.clipboard_clear_secs, 7);
+        assert_eq!(eff.kdf_profile, KdfProfile::HighSecurity);
     }
 
     #[test]
