@@ -83,7 +83,7 @@ This document provides context for Claude to continue developing Vaultic.
 ```bash
 # Verify everything works
 cargo build --release        # Builds four binaries
-cargo test --release         # 540 passing
+cargo test --release         # 432 passing
 
 # CLI
 ./target/release/vaultic --help
@@ -519,7 +519,7 @@ cargo build                 # Debug build
 cargo build --release       # Release build
 
 # Test
-cargo test                  # All tests (540 passing)
+cargo test                  # All tests (432 passing)
 cargo test tui              # TUI tests only
 cargo test storage          # Storage tests only
 
