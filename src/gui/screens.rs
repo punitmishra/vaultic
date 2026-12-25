@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::gui::theme::{Theme, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, THEME_NAMES};
 use crate::gui::worker::Command;
-use crate::gui::{AgentView, Toast, VaulticGui, COPY_TOAST_SUFFIX};
+use crate::gui::{AgentView, EditorMode, EntryDraft, Toast, VaulticGui, COPY_TOAST_SUFFIX};
 
 /// Top header panel: title, version, theme picker, refresh button.
 pub(crate) fn draw_header(ctx: &egui::Context, app: &mut VaulticGui) {
@@ -251,6 +251,12 @@ fn draw_unlocked(
             if ui.small_button("Lock").clicked() {
                 let _ = app.cmd_tx().send(Command::Lock);
             }
+            ui.add_space(SPACE_SM);
+            if ui.small_button("New entry").clicked() {
+                app.unlocked.editor = EditorMode::Creating(EntryDraft::default());
+                app.unlocked.editor_error = None;
+                app.unlocked.editor_busy = false;
+            }
         });
     });
     if !vault_path_label.is_empty() {
@@ -289,6 +295,9 @@ fn draw_unlocked(
     if let Some(t) = &app.unlocked.toast {
         draw_toast(ctx, &theme, t);
     }
+
+    draw_entry_editor(ctx, app, &theme);
+    draw_delete_confirm(ctx, app, &theme);
 }
 
 /// Process arrow keys / j / k / `/` from anywhere in the unlocked view.
@@ -455,6 +464,23 @@ fn draw_detail_pane(ui: &mut egui::Ui, _ctx: &egui::Context, app: &mut VaulticGu
     }
 
     ui.add_space(SPACE_SM);
+    ui.horizontal(|ui| {
+        if ui.small_button("Edit").clicked() {
+            // Capture the full entry now so that every field the form does
+            // not expose (custom_fields, entry_type, rotation_days, …) is
+            // preserved at Save, even if the user selects a different entry
+            // in the background list while this editor is open.
+            app.unlocked.editor =
+                EditorMode::Editing(detail.clone(), EntryDraft::from_entry(&detail));
+            app.unlocked.editor_error = None;
+            app.unlocked.editor_busy = false;
+        }
+        if ui.small_button("Delete").clicked() {
+            app.unlocked.confirm_delete = Some(detail.id);
+        }
+    });
+
+    ui.add_space(SPACE_SM);
 
     if let Some(username) = &detail.username {
         labeled_value(ui, theme, "Username", username);
@@ -610,6 +636,183 @@ fn copy_with_clear(app: &mut VaulticGui, value: &str, base_message: &str) {
                 shown_at: Instant::now(),
             });
         }
+    }
+}
+
+/// What the editor modal decided this frame. Kept tiny so the egui closure
+/// can set it without holding a borrow across the command dispatch below.
+enum EditorAction {
+    None,
+    Cancel,
+    Save,
+}
+
+/// Add/edit form. Draws nothing when the editor is `Closed`. On Save it builds
+/// a `VaultEntry` (for the Editing path by applying the form fields onto the
+/// entry captured when the editor opened, so every unshown field survives)
+/// and sends the worker command; the editor closes when `Event::EntrySaved`
+/// arrives (or shows an inline error on `Event::EntryMutationFailed`).
+fn draw_entry_editor(ctx: &egui::Context, app: &mut VaulticGui, theme: &Theme) {
+    let is_editing = matches!(app.unlocked.editor, EditorMode::Editing(_, _));
+    let is_open = !matches!(app.unlocked.editor, EditorMode::Closed);
+    if !is_open {
+        return;
+    }
+    let title = if is_editing {
+        "Edit entry"
+    } else {
+        "New entry"
+    };
+    let busy = app.unlocked.editor_busy;
+    let error = app.unlocked.editor_error.clone();
+
+    let mut action = EditorAction::None;
+    let mut can_save = false;
+
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let draft = match &mut app.unlocked.editor {
+                EditorMode::Creating(d) => d,
+                EditorMode::Editing(_, d) => d,
+                EditorMode::Closed => return,
+            };
+
+            draft_field(ui, theme, "Name", &mut draft.name);
+            draft_field(ui, theme, "Username", &mut draft.username);
+            draft_field(ui, theme, "Password", &mut draft.password);
+            draft_field(ui, theme, "URL", &mut draft.url);
+            draft_field(ui, theme, "Tags (comma-separated)", &mut draft.tags);
+            draft_field(ui, theme, "Folder", &mut draft.folder);
+            draft_field(ui, theme, "TOTP secret", &mut draft.totp_secret);
+
+            ui.checkbox(&mut draft.favorite, "Favorite");
+            ui.add_space(SPACE_SM);
+
+            ui.label(egui::RichText::new("Notes").color(theme.fg_muted));
+            ui.add(
+                egui::TextEdit::multiline(&mut draft.notes)
+                    .desired_width(360.0)
+                    .desired_rows(3),
+            );
+
+            can_save = !busy && draft.is_valid();
+
+            if let Some(err) = &error {
+                ui.add_space(SPACE_SM);
+                ui.colored_label(theme.error, err.as_str());
+            }
+
+            ui.add_space(SPACE_MD);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        can_save,
+                        egui::Button::new(if busy { "Saving…" } else { "Save" }),
+                    )
+                    .clicked()
+                {
+                    action = EditorAction::Save;
+                }
+                if ui.button("Cancel").clicked() {
+                    action = EditorAction::Cancel;
+                }
+            });
+        });
+
+    match action {
+        EditorAction::None => {}
+        EditorAction::Cancel => {
+            app.unlocked.editor.close_and_wipe();
+            app.unlocked.editor_error = None;
+            app.unlocked.editor_busy = false;
+        }
+        EditorAction::Save => {
+            // Build the command in an inner scope so the borrows on
+            // `app.unlocked` end before we mutate `editor_busy`/send.
+            let cmd = match &app.unlocked.editor {
+                EditorMode::Creating(d) => Some(Command::AddEntry {
+                    entry: Box::new(d.to_new_entry()),
+                }),
+                EditorMode::Editing(base, d) => {
+                    // Apply the form fields onto the entry captured when the
+                    // editor opened. This preserves every field the form does
+                    // not expose regardless of the current selection — no
+                    // re-read of `app.unlocked.detail`, no `to_new_entry`
+                    // fallback that would clobber hidden fields.
+                    Some(Command::EditEntry {
+                        entry: Box::new(d.to_edited_entry(base)),
+                    })
+                }
+                EditorMode::Closed => None,
+            };
+            if let Some(cmd) = cmd {
+                app.unlocked.editor_busy = true;
+                app.unlocked.editor_error = None;
+                let _ = app.cmd_tx().send(cmd);
+            }
+        }
+    }
+}
+
+/// One labeled single-line text field for the editor form.
+fn draft_field(ui: &mut egui::Ui, theme: &Theme, label: &str, value: &mut String) {
+    ui.label(egui::RichText::new(label).color(theme.fg_muted));
+    ui.add(egui::TextEdit::singleline(value).desired_width(360.0));
+    ui.add_space(SPACE_SM);
+}
+
+/// Confirmation dialog for deleting the selected entry. On confirm, sends
+/// `Command::DeleteEntry`; the detail pane clears when `Event::EntryDeleted`
+/// arrives.
+fn draw_delete_confirm(ctx: &egui::Context, app: &mut VaulticGui, theme: &Theme) {
+    let Some(id) = app.unlocked.confirm_delete else {
+        return;
+    };
+    let name = app
+        .unlocked
+        .entries
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+
+    let mut confirm = false;
+    let mut cancel = false;
+
+    egui::Window::new("Delete entry")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(format!("Delete \"{}\"?", name))
+                    .color(theme.fg)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new("This cannot be undone.")
+                    .small()
+                    .color(theme.fg_muted),
+            );
+            ui.add_space(SPACE_MD);
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if confirm {
+        let _ = app.cmd_tx().send(Command::DeleteEntry { id });
+        app.unlocked.confirm_delete = None;
+    } else if cancel {
+        app.unlocked.confirm_delete = None;
     }
 }
 

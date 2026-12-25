@@ -42,6 +42,16 @@ pub enum Command {
     Search { query: String },
     /// Send `Method::GetTotp` for the given id; reply via `Event::Totp`.
     GetTotp { id: Uuid },
+    /// Add a new entry to the unlocked vault. On success emits
+    /// `Event::EntrySaved` and refreshes the list. The `VaultEntry` is boxed
+    /// to keep the `Command` enum small.
+    AddEntry { entry: Box<VaultEntry> },
+    /// Replace an existing entry (matched by `entry.id`). On success emits
+    /// `Event::EntrySaved` and refreshes the list.
+    EditEntry { entry: Box<VaultEntry> },
+    /// Delete an entry by id. On success emits `Event::EntryDeleted` and
+    /// refreshes the list.
+    DeleteEntry { id: Uuid },
     /// Spawn a 30s timer; if the system clipboard still contains
     /// `sentinel` when it expires, replace the contents with an empty
     /// string. Caller is responsible for calling `clipboard.set_text` first.
@@ -68,6 +78,15 @@ pub enum Event {
     Entry(Box<VaultEntry>),
     /// Result of `Method::GetTotp`.
     Totp { id: Uuid, view: TotpView },
+    /// An add or edit succeeded; carries the id of the stored entry so the
+    /// GUI can select it.
+    EntrySaved { id: Uuid },
+    /// A delete succeeded; carries the id of the removed entry.
+    EntryDeleted { id: Uuid },
+    /// An add/edit/delete failed at the agent level (bad semantics, not a
+    /// dropped connection). The reason is suitable for inline display in the
+    /// editor so the form stays open rather than a global Offline banner.
+    EntryMutationFailed { reason: String },
 }
 
 /// Spawn the worker on the supplied tokio runtime. Returns immediately.
@@ -233,6 +252,27 @@ async fn handle(
             }
             Err(e) => report_call_failure(client, event_tx, "get_totp", e),
         },
+        Command::AddEntry { entry } => match c.add_entry(*entry).await {
+            Ok(id) => {
+                let _ = event_tx.send(Event::EntrySaved { id });
+                refresh_entries(c, event_tx).await;
+            }
+            Err(e) => report_mutation_failure(client, event_tx, "add_entry", e),
+        },
+        Command::EditEntry { entry } => match c.edit_entry(*entry).await {
+            Ok(id) => {
+                let _ = event_tx.send(Event::EntrySaved { id });
+                refresh_entries(c, event_tx).await;
+            }
+            Err(e) => report_mutation_failure(client, event_tx, "edit_entry", e),
+        },
+        Command::DeleteEntry { id } => match c.delete_entry(id).await {
+            Ok(()) => {
+                let _ = event_tx.send(Event::EntryDeleted { id });
+                refresh_entries(c, event_tx).await;
+            }
+            Err(e) => report_mutation_failure(client, event_tx, "delete_entry", e),
+        },
         Command::ClearClipboardIfMatches { sentinel } => {
             // Run the timer in a detached task so the request loop stays
             // responsive. If the clipboard still holds `sentinel` after
@@ -296,4 +336,39 @@ fn report_call_failure(
     let _ = event_tx.send(Event::Offline {
         reason: format!("{}: {}", op, err),
     });
+}
+
+/// Pull a fresh entry list and emit it as `Event::Entries`, so the GUI's
+/// list updates immediately after a mutation (same shape as the Unlock arm).
+/// A failure here is non-fatal: the 5s timer and the user's next action will
+/// recover, so we swallow the error rather than tearing anything down.
+async fn refresh_entries(client: &mut AgentClient, event_tx: &mpsc::Sender<Event>) {
+    if let Ok(entries) = client.list_summary().await {
+        let _ = event_tx.send(Event::Entries(entries));
+    }
+}
+
+/// Report an add/edit/delete failure. Both cases emit
+/// `Event::EntryMutationFailed` so the message is shown inline (in the editor,
+/// or as a toast for a delete) rather than tearing the view down to a global
+/// Offline banner. Agent-level errors (bad semantics on a still-healthy
+/// connection) keep the client; transport failures additionally null the
+/// client so the next command reconnects.
+fn report_mutation_failure(
+    client: &mut Option<AgentClient>,
+    event_tx: &mpsc::Sender<Event>,
+    op: &str,
+    err: ClientError,
+) {
+    if let ClientError::Agent(ref ae) = err {
+        let _ = event_tx.send(Event::EntryMutationFailed {
+            reason: ae.message.clone(),
+        });
+    } else {
+        // Transport error: the open client is no longer usable.
+        *client = None;
+        let _ = event_tx.send(Event::EntryMutationFailed {
+            reason: format!("{}: {}", op, err),
+        });
+    }
 }
