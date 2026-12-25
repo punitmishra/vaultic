@@ -194,6 +194,25 @@ pub fn unlock_method(
     Ok(())
 }
 
+/// The MANDATORY sole-method lockout rule, extracted so the real handler and
+/// its tests share ONE implementation.
+///
+/// A FIDO2/hardware key must never become the ONLY way into the vault: losing
+/// it would permanently brick the vault. Adding a passkey never removes an
+/// existing password/recovery method, so the add is safe exactly when the
+/// keyring already has a [`has_password`]/[`has_recovery`] method — or when the
+/// user explicitly passes `--force`.
+///
+/// Returns `true` when adding a hardware key is allowed, `false` when it must
+/// be refused. NOT feature-gated: it only inspects the keyring, so its test
+/// runs on the normal default-build `cargo test`.
+///
+/// [`has_password`]: crate::crypto::keys::VaultKeyring::has_password
+/// [`has_recovery`]: crate::crypto::keys::VaultKeyring::has_recovery
+pub fn fido2_lockout_ok(keyring: &crate::crypto::keys::VaultKeyring, force: bool) -> bool {
+    force || keyring.has_password() || keyring.has_recovery()
+}
+
 /// Register a FIDO2/YubiKey credential as a new unlock method.
 ///
 /// Models the recovery-add flow: unlock the vault key with the master
@@ -220,7 +239,7 @@ fn add_yubikey_method(
     // never become the ONLY way into the vault, or losing it permanently
     // bricks the vault. Adding a passkey never removes a password/recovery
     // method, so it is safe exactly when one of those already exists.
-    if !force && !keyring.has_password() && !keyring.has_recovery() {
+    if !fido2_lockout_ok(&keyring, force) {
         Output::error(
             "Refusing to add a FIDO2 key as the sole unlock method: losing it would \
              permanently lock you out of this vault.",

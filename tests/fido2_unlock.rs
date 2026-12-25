@@ -8,13 +8,15 @@
 //! master password, a passkey entry is registered and persisted alongside it,
 //! and a fresh load of the keyring unlocks back to the identical vault key.
 //!
-//! The lockout-guard test is driven at the `VaultKeyring` level (the CLI add is
-//! feature-gated behind `fido2`): it asserts the exact predicate the handler
-//! uses to refuse making a hardware key the sole unlock method.
+//! The lockout-guard test calls the handler's own [`fido2_lockout_ok`] decision
+//! function directly (the CLI add path is feature-gated behind `fido2`, but the
+//! guard itself only inspects the keyring and is not gated). Sharing the real
+//! code means a regression that dropped or inverted the guard fails this test.
 
 use tempfile::tempdir;
 use uuid::Uuid;
 
+use vaultic::cli::handlers::unlock_method::fido2_lockout_ok;
 use vaultic::crypto::kek::derive_from_password;
 use vaultic::crypto::keys::{EncryptedVaultKey, MethodData, UnlockMethod, VaultKey, VaultKeyring};
 use vaultic::crypto::wrap::{unwrap_vault_key, wrap_vault_key};
@@ -142,23 +144,26 @@ fn unlock_fails_with_corrupted_ciphertext() {
 
 #[test]
 fn lockout_guard_refuses_sole_fido2_method_without_force() {
-    // Driven at the VaultKeyring level because the CLI add path is gated behind
-    // the `fido2` feature. This asserts the exact predicate the handler uses:
-    // refuse when the only method left would be the hardware key.
+    // Exercises the handler's REAL guard decision (`fido2_lockout_ok`) rather
+    // than an inline copy of the predicate, so a regression that dropped or
+    // inverted the guard would fail here.
     let auth = SoftwareAuthenticator::new();
     let vault_key = VaultKey::generate();
     let passkey = register_fido2(&auth, &vault_key, Some("Sole Key".to_string())).unwrap();
     let passkey_id = passkey.id;
 
-    // A keyring whose ONLY method is the passkey: the guard condition holds, so
-    // the handler must refuse unless --force is given.
+    // A keyring whose ONLY method is the passkey (no password, no recovery): the
+    // real guard must REFUSE without --force, and ALLOW with --force.
     let mut sole = VaultKeyring::new(Uuid::new_v4());
     sole.add_key(passkey.clone());
 
-    let would_be_refused = !sole.has_password() && !sole.has_recovery();
     assert!(
-        would_be_refused,
+        !fido2_lockout_ok(&sole, false),
         "a keyring with only a passkey must trip the lockout guard"
+    );
+    assert!(
+        fido2_lockout_ok(&sole, true),
+        "--force must override the sole-method lockout guard"
     );
     assert!(sole.is_sole_unlock_method(&passkey_id));
 
@@ -192,9 +197,8 @@ fn lockout_guard_refuses_sole_fido2_method_without_force() {
     .unwrap();
     with_password.add_key(second_passkey);
 
-    let guard_allows = with_password.has_password() || with_password.has_recovery();
     assert!(
-        guard_allows,
+        fido2_lockout_ok(&with_password, false),
         "adding a passkey alongside a password must be allowed"
     );
     assert!(!with_password.is_sole_unlock_method(&passkey_id));
