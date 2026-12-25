@@ -5,10 +5,12 @@ daemon) and its clients. The agent holds an unlocked vault key in memory and
 exposes that capability to local clients — initially the upcoming `vaultic-gui`
 binary, eventually browser extensions and other tools.
 
-> Status: **draft, v1**. Session 1 of the work tracked in
-> [issue #9](https://github.com/punitmishra/vaultic/issues/9) ships the
-> protocol types and the binary entry. The socket listener and method
-> handlers ship in Session 2.
+> Status: **implemented, protocol v1**. The socket listener and all 13 method
+> handlers ship, including the read-write methods (`add_entry` / `edit_entry` /
+> `delete_entry`, [issue #23](https://github.com/punitmishra/vaultic/issues/23))
+> and the additive `capabilities` handshake. `PROTOCOL_VERSION` remains `1`;
+> write support is advertised through `capabilities`, not a version bump.
+> Original tracking: [issue #9](https://github.com/punitmishra/vaultic/issues/9).
 
 ## Architecture
 
@@ -83,7 +85,7 @@ requests on a single connection.
 
 | Method | Params | Result | Notes |
 |---|---|---|---|
-| `ping` | — | `{ "agent_version": "x.y.z", "protocol_version": 1 }` | Liveness + version handshake. No vault state required. |
+| `ping` | — | `{ "agent_version": "x.y.z", "protocol_version": 1, "capabilities": [str] }` | Liveness + version handshake. No vault state required. `capabilities` is additive (see **Capabilities**). |
 | `status` | — | `{ "unlocked": bool, "vault_path": str?, "entry_count": uint?, "expires_at": rfc3339? }` | Current agent state. Always succeeds. |
 | `unlock` | `{ "vault_path": str, "derived_key_hex": str (64 chars) }` | `{ "unlocked": true }` | See **Authentication**. |
 | `lock` | — | `{ "locked": true }` | Idempotent. |
@@ -92,10 +94,31 @@ requests on a single connection.
 | `get_totp` | `{ "id": uuid }` | `{ "code": str, "period_remaining_seconds": uint, "period_total_seconds": uint }` | Requires unlocked. Errors with `not_found` if entry has no `totp_secret`. |
 | `search` | `{ "query": str }` | `[ EntrySummary ]` | Requires unlocked. Fuzzy match on name/username/url/tags. |
 | `list_filtered` | `{ "filter": SearchFilter }` | `[ EntrySummary ]` | Requires unlocked. Same fuzzy + flag filtering the local CLI does (query, entry_type, tags, folder, favorites_only, needs_rotation, weak_passwords, limit, offset). |
+| `add_entry` | `{ "entry": VaultEntry }` | `{ "id": uuid }` (`MutationResult`) | Requires unlocked. Validates the entry (non-empty name, parseable TOTP secret). Errors with `already_exists` if the entry id is already present, `bad_request` on validation failure. |
+| `edit_entry` | `{ "entry": VaultEntry }` | `{ "id": uuid }` (`MutationResult`) | Requires unlocked. **Server-authoritative** (see below). Errors with `not_found` if no entry has that id, `bad_request` on validation failure. |
+| `delete_entry` | `{ "id": uuid }` | `{ "deleted": true }` | Requires unlocked. Errors with `not_found` if the id is absent. |
 
-Schemas for `EntrySummary` and the various views are defined in the canonical
-Rust types in `src/agent/protocol.rs`. Their JSON representations are pinned
-by tests (`json_shape_*`) so they cannot drift silently.
+Schemas for `EntrySummary`, `MutationResult`, and the various views are defined
+in the canonical Rust types in `src/agent/protocol.rs`. Their JSON
+representations are pinned by tests (`json_shape_*`) so they cannot drift
+silently.
+
+#### Server-authoritative writes (`add_entry` / `edit_entry`)
+
+The wire carries a whole `VaultEntry`, so the daemon — not the client — owns
+every server-managed field. On `edit_entry` the daemon loads the stored entry
+and **overwrites** `id`, `created_at`, `last_accessed`, `password_strength`,
+`password_history`, and `password_changed_at` from storage; only user-editable
+fields (name, username, password, url, notes, custom_fields, tags, favorite,
+folder, totp_secret, entry_type, rotation_days, shared_with, ssh_key_data,
+env_mappings) survive from the incoming entry.
+
+**Password history is managed by the server.** When the password changes (or is
+removed), the daemon pushes the OLD password into `password_history` and stamps
+`password_changed_at` itself, exactly as the CLI `edit` path does. Clients MUST
+NOT attempt to manage history or timestamps: any client-supplied
+`password_history` / `password_changed_at` is ignored. This mirrors the CLI so
+a vault written through the daemon is byte-identical to one written locally.
 
 ### Stable error codes
 
@@ -108,8 +131,28 @@ by tests (`json_shape_*`) so they cannot drift silently.
 | `ipc` | Wire-format problem: bad framing, invalid JSON, oversized frame. |
 | `not_implemented` | This method or feature is not implemented in this daemon version. |
 | `protocol_mismatch` | Client and daemon disagree on protocol version. |
+| `already_exists` | A mutation would create an entry whose id already exists (`add_entry`). |
+| `bad_request` | The request was well-formed on the wire but failed validation: empty entry name, unparseable TOTP secret, or similar. |
 
 New codes will be **added** rather than repurposed.
+
+## Capabilities (additive)
+
+`ping` returns a `capabilities` array alongside the version fields. It is the
+**additive** way clients learn what a daemon can do without a breaking version
+bump:
+
+- A write-capable daemon (one that serves `add_entry` / `edit_entry` /
+  `delete_entry`) includes `"write"` in `capabilities`.
+- An older, read-only daemon predates the field and omits it. Clients MUST
+  deserialize a missing `capabilities` as an empty list (the Rust type uses
+  `#[serde(default)]`).
+
+Therefore a client detects write support by the **presence of `"write"`**, not
+by inspecting `PROTOCOL_VERSION` — which stays `1`. A read-only daemon is one
+whose `ping` response lacks `"write"`; such a daemon rejects the write methods
+with `not_implemented`. This keeps new clients compatible with old daemons and
+vice versa.
 
 ### Events (daemon → client, unsolicited)
 
@@ -190,7 +233,8 @@ $ vaultic-agent stop     # signals running daemon to shut down
 $ vaultic-agent status   # prints socket path + version + state
 ```
 
-There's no integration with `launchd` or `systemd` in v1. That's a follow-up.
+Login auto-start via `launchd` / `systemd --user` is available through
+`vaultic-agent service install | uninstall | status` (added in v2.3.2, #22).
 
 The daemon auto-locks after **15 minutes** of inactivity (configurable in a
 later session — same default as the existing CLI session timeout).

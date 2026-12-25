@@ -5,7 +5,95 @@ All notable changes to Vaultic are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.4.0] - Unreleased
+
+The A-grade program. The theme is the write path (agent + GUI now mutate
+vaults), a real FIDO2 unlock method, a real config system, and — above all —
+documentation reconciled to the code. Nothing here claims more than the code
+delivers; FIDO2 hardware in particular is honestly labelled as CI-verified
+only against a software authenticator (see below).
+
+### Added
+
+- **Agent write methods** ([#23](https://github.com/punitmishra/vaultic/issues/23))
+  — `vaultic-agent` now serves `add_entry`, `edit_entry`, and `delete_entry`
+  over the Unix-socket protocol, taking it from read-only to read-write. Edits
+  are **server-authoritative**: the daemon overwrites every server-managed
+  field (`id`, `created_at`, `last_accessed`, `password_strength`,
+  `password_history`, `password_changed_at`) from the stored entry and archives
+  the old password into history itself, so a client cannot forge or skip
+  history. Two new stable error codes (`already_exists`, `bad_request`) and a
+  `MutationResult { id }` reply shape accompany the methods.
+- **Protocol capabilities handshake** — `ping` now returns a `capabilities`
+  array. A write-capable daemon advertises `"write"`; an older read-only daemon
+  omits it. Clients detect write support by the presence of `"write"`, **not**
+  by a version bump — `PROTOCOL_VERSION` stays `1` (the change is additive).
+- **GUI create / edit / delete** ([#97](https://github.com/punitmishra/vaultic/pull/97))
+  — `vaultic-gui` gained add/edit/delete worker commands and egui forms, so the
+  desktop app is now read-write rather than read-only.
+- **FIDO2 real unlock method** ([#25](https://github.com/punitmishra/vaultic/issues/25))
+  — a real CTAP2 `hmac-secret` authenticator plus an always-compiled software
+  authenticator. The register → unlock round trip derives a domain-separated
+  KEK from the `hmac-secret` output and wraps the `VaultKey` with it. Wired into
+  the CLI as `vaultic unlock-method add yubikey` (alias `fido2`) and
+  `vaultic unlock --fido2`, both requiring a `--features fido2` build. A
+  **mandatory sole-method lockout guard** refuses to add a hardware key as the
+  only unlock method unless `--force` is given, so losing the key cannot
+  permanently brick the vault. The whole register/unlock scheme is CI-verified
+  against the **software** authenticator; a physical YubiKey is exercised only
+  by an **`#[ignore]`d hardware suite** (`cargo test --features fido2 --test
+  fido2_hardware -- --ignored`). Hardware remains **not** CI-verified.
+- **Config system** ([#100](https://github.com/punitmishra/vaultic/pull/100))
+  — a real `config` module with a `config get | set | list | unset | path` CLI
+  over a fixed key set (`ollama.url`, `ollama.model`, `clipboard.clear_secs`,
+  `kdf.profile`, `theme`, `vault.path`). Values are honored everywhere with
+  strict **CLI > environment > file > built-in default** precedence. A
+  `clipboard.clear_secs` of `0` means *never* auto-clear. `kdf.profile`
+  (`standard` / `high_security`) feeds `vaultic init`; the `--high-security`
+  flag still wins over config.
+- **`vaultic share create | receive | open`** ([#98](https://github.com/punitmishra/vaultic/pull/98))
+  — the `share` command is now a subcommand group. `create` builds an
+  authenticated share (sender signature + recipient authorization + optional
+  expiry) and either prints a link or writes a self-contained artifact;
+  `receive` (alias `open`) verifies sender signature, recipient authorization,
+  and expiry before importing, and reads at most 512 KiB of artifact (bounded
+  decode) to prevent an over-size file from exhausting memory. Round-trip and
+  forgery tests cover the path.
+
+### Changed
+
+- **`cli/mod.rs` decomposed** ([#96](https://github.com/punitmishra/vaultic/pull/96))
+  — the former CLI monolith is now `cli/args.rs` (clap types), `cli/ui.rs`
+  (output/prompt helpers), and `cli/handlers/*.rs` (one module per command
+  group). `main.rs` is a thin shim.
+- **High-security `init` KDF hardened** — the `--high-security` profile now uses
+  Argon2id **256 MiB / t=4 / p=8** (standard stays 64 MiB / t=3 / p=4).
+- **Session secret mixed with the OS keychain** — the CLI session key is now
+  mixed with a keychain-held secret where available, reducing the at-rest
+  recomputability called out in #46/#77.
+
+### Security
+
+- **AEAD / at-rest tamper tests** and a **real-KDF integration** test plus an
+  end-to-end CLI golden-master test (`tests/at_rest_tamper.rs`,
+  `tests/cli_e2e.rs`) guard the encryption and vault-format paths.
+- **AI endpoint safety** ([#47](https://github.com/punitmishra/vaultic/issues/47))
+  — non-loopback plain-HTTP AI endpoints remain refused; `config`-set endpoints
+  go through the same guard (`tests/config_endpoint_safety.rs`).
+- **Dependency trim + audit bumps** — unused dependencies removed, `serde_json`
+  and `sequoia-openpgp` bumped for their advisories; the gating `cargo audit`
+  stays green.
+
+### Known limitations (honest)
+
+- **FIDO2 hardware is not CI-verified** — only the software authenticator is.
+  Run the ignored hardware suite with a physical YubiKey to verify a device.
+- **`unlock-method remove` is still a stub** — it prints a to-be-implemented
+  message and changes nothing, so a FIDO2 key cannot yet be removed or made the
+  sole method via the CLI.
+- **`--one-time` / `--expires` are not enforced on offline share artifacts** —
+  exported files and links can be received more than once; one-time is honored
+  only for agent-mediated retrieval.
 
 ## [2.3.3] - 2026-11-29
 

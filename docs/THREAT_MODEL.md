@@ -85,9 +85,16 @@ what it explicitly does not.
     (`crypto/kek.rs::derive_from_password`). Default cost 64 MiB.
   - **BIP39 recovery** → HKDF-SHA256 over the 64-byte seed
     (`crypto/kek.rs::derive_from_recovery_seed`).
-  - **Hardware (FIDO2 HMAC)** → HKDF-SHA256 over the HMAC response
-    (`crypto/kek.rs::derive_from_hardware_response`). *Structure only —
-    see §5 / issue #25.*
+  - **Hardware (FIDO2 / YubiKey)** → the CTAP2 `hmac-secret` extension output
+    is run through a **domain-separated** HKDF-SHA256 to produce the KEK
+    (`crypto/kek.rs::derive_from_passkey_prf`, `fido2/unlock.rs`), which wraps
+    the VaultKey. Only the credential id and the 32-byte `hmac-secret` salt are
+    persisted (in `keyring.json`); the `hmac-secret` output itself never
+    touches disk, so a stolen disk without the physical key cannot re-derive
+    the KEK. Tampering with the stored salt or credential yields a different
+    KEK and the AEAD unwrap fails cleanly. Implemented and CI-verified against a
+    software authenticator; real hardware is verified only by the ignored suite
+    (see §5 / issue #25).
 - `kdf_params.json` holds no secret, so leaking it does not help beyond
   revealing the (deliberately expensive) KDF cost.
 
@@ -222,6 +229,13 @@ what it explicitly does not.
   X25519 ECDH + XChaCha20-Poly1305 (`sharing/mod.rs`, `crypto/mod.rs`), so a
   carrier who relays the payload cannot read it without the recipient's
   private key.
+- **The receive path verifies before importing.** `vaultic share receive`
+  (alias `open`) runs sender-signature verification, recipient-authorization
+  verification, and expiry verification (`SharingManager::open_envelope`)
+  *before* any entry is written; any failure returns before an import happens.
+  File artifacts are read with a **bounded decode** — the receiver rejects a
+  share file larger than 512 KiB before allocating it — so an attacker-named
+  multi-GB "share" cannot OOM the process.
 
 **Does NOT defend against:**
 
@@ -295,7 +309,7 @@ issues.
 |---|---|---|
 | **Master key not `mlock`'d** | Under memory pressure the daemon's/CLI's key region may swap to disk, surviving as plaintext in swap. | [#24](https://github.com/punitmishra/vaultic/issues/24) — dedicated secret allocator + `MCL_FUTURE`. Not shipped. |
 | **`bincode 1.x` (unmaintained)** | Every encrypted entry is `bincode`-serialized before encryption; the direct dep is unmaintained. Not a live exploit (input is always our own decrypted, authenticated data) but a maintenance/robustness risk. | [#6](https://github.com/punitmishra/vaultic/issues/6) — `bincode 1 → 2`, needs a vault-format migration design. |
-| **FIDO2 / hardware unlock is structure-only** | The hardware-KEK derivation path exists (`crypto/kek.rs`) but has not been exercised against real hardware; do not rely on it as a live unlock method yet. | [#25](https://github.com/punitmishra/vaultic/issues/25) — hardware test pass. |
+| **FIDO2 hardware unlock not CI-verified** | The CTAP2 `hmac-secret` unlock method is implemented and wired into the CLI, and the register → unlock round trip is CI-verified against a **software** authenticator — but a **physical YubiKey is exercised only by an `#[ignore]`d suite**, so real-hardware behavior is unverified in CI. Also `unlock-method remove` is still a stub, so a FIDO2 key cannot yet be removed or made the sole method via the CLI. Keep a password or recovery key. | [#25](https://github.com/punitmishra/vaultic/issues/25) — hardware test pass; `remove` implementation. |
 | **`sequoia-openpgp 1.x` advisory (feature-gated)** | Only compiled with `--features gpg`, off by default. Open RUSTSEC advisory on the 1.x line. | Tracked in `SECURITY.md`; bump to 2.x is an API migration. |
 | **No audit log of secret access** | The daemon does not record which entries were read, so post-incident "what did the AI/attacker touch?" cannot be answered from Vaultic itself. | Deliberate (log placement/readability needs design); noted in `AGENT_PROTOCOL.md`. |
 | **No vault-wide rollback/integrity protection** | Per-record AEAD detects tampering of a record but not reversion of `db/` to an old encrypted state. | Not yet tracked; noted here (§3.1). |

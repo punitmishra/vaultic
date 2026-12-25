@@ -14,11 +14,34 @@ This document provides context for Claude to continue developing Vaultic.
 
 ---
 
-## Current Status: v2.3.3
+## Current Status: v2.4.0 (unreleased)
 
-### Checkpoint: 2026-11-29
+### Checkpoint: 2026-12-25
 
-> v2.3.3 is a security patch: `sequoia-openpgp` 2.3.0 → 2.5.0 clears seven
+> v2.4.0 is the "A-grade" program: the write path and an honesty pass. The
+> daemon and GUI now **write** (add/edit/delete), with a server-authoritative
+> history model and a `capabilities` handshake (#23). FIDO2 is a **real CTAP2
+> `hmac-secret` unlock method** wired into the CLI (`unlock-method add yubikey`
+> / `unlock --fido2`), feature-gated behind `--features fido2`, CI-verified
+> against a **software** authenticator and hardware-verified **only** via an
+> `#[ignore]`d suite (a physical YubiKey is required; hardware is **not**
+> CI-verified) (#25). `config get/set/list/unset/path` is a real settings
+> system honored everywhere (CLI > env > file > default; `clipboard.clear_secs`
+> `0` = never). `cli/mod.rs` was decomposed into `args` / `ui` / `handlers/*`.
+> `share` became a `create | receive | open` group with sender-signature +
+> authorization + expiry verification and bounded (512 KiB) decode. This
+> checkpoint also reconciled every doc to the code and removed the historical
+> overclaims (see "What changed from the old docs" below). Counts reflect the
+> real `cargo test` on this branch.
+>
+> **What changed from the old docs (removed overclaims):** dropped "100%
+> feature complete"; corrected "Random 256-bit VaultKey" (the data key is the
+> Argon2id-derived master key, wrapped under per-method KEKs); dropped the
+> READ-ONLY framing of the agent and GUI (both now write); corrected the "540
+> tests" figure to the real counts; corrected the daemon's method count
+> (9 → 13) and the "FIDO2 structure-only / needs hardware" status.
+>
+> v2.3.3 was a security patch: `sequoia-openpgp` 2.3.0 → 2.5.0 clears seven
 > OpenPGP advisories for `--features gpg` users, and the gating
 > `cargo audit` is back to green (the AVX-512 `curve25519-dalek` advisory
 > is waived as uncompiled on the stable default build) (#82).
@@ -44,11 +67,11 @@ This document provides context for Claude to continue developing Vaultic.
 
 **Build Status**: COMPILING AND RUNNING (four binaries)
 **Binaries**: `vaultic` (CLI/TUI), `vaultic-agent` (daemon), `vaultic-gui` (egui app), `vaultic-mcp` (MCP server)
-**Tests**: 540 passing (249 lib + 227 bin + 59 integration + 5 doc) on `main`
-**Core Workflow**: FULLY FUNCTIONAL
-**TUI**: FULLY IMPLEMENTED + 4 themes (default/dracula/solarized-dark/monochrome)
-**GUI**: FULLY IMPLEMENTED — unlock + list + detail + live TOTP + 4 themes + keyboard nav
-**Daemon**: FULLY IMPLEMENTED — Unix socket, peer-cred auth, 9 protocol methods, inactivity lock, mlock'd master key (#51)
+**Tests**: 432 passing on the default `cargo test` — 315 lib + 0 bin + 112 integration (9 files) + 5 doc; plus 1 ignored (the `cli_e2e` PTY golden master) and a 4-test `#[ignore]`d real-hardware FIDO2 suite compiled only under `--features fido2`. (The former "bin tests" moved into the lib crate when `cli/mod.rs` was decomposed, so lib now carries the CLI parsing/handler tests.)
+**Core Workflow**: FUNCTIONAL (init/unlock/add/list/get/edit/delete/search/lock verified)
+**TUI**: IMPLEMENTED + 4 themes (default/dracula/solarized-dark/monochrome)
+**GUI**: READ-WRITE — unlock + list + detail + live TOTP + add/edit/delete forms + 4 themes + keyboard nav
+**Daemon**: READ-WRITE — Unix socket, peer-cred auth, 13 protocol methods (incl. add/edit/delete), `capabilities` handshake, server-authoritative password history, inactivity lock, best-effort `mlock`'d master key (#51)
 **MCP**: FULLY IMPLEMENTED — Model Context Protocol server for AI tool integration
 **Benchmarks**: `cargo bench --bench vault_ops` covers list/search/get/add/unlock against 10k entries
 **Audit**: `cargo audit` is **green and gating**. Reachable TLS advisories are fixed by upgrade: `rustls` 0.23.46, `rustls-webpki` 0.103.17, `webpki-root-certs` 1.0.12 (cert-trust advisories RUSTSEC-2026-0285/0346/0348/0349/0382/0383, all reached via `reqwest` for HIBP/Ollama), and `sequoia-openpgp` 2.5.0 (clears the OpenPGP advisories RUSTSEC-2026-0609/0610/0611/0612/0613/0614/0615 behind the optional `gpg` feature). The remaining advisories are waived in `.cargo/audit.toml`, each individually verified unreachable in the compiled binaries: `rmcp` DNS-rebinding (RUSTSEC-2026-0189 — `vaultic-mcp` is stdio-only); `quinn-proto`/`quinn-udp` QUIC (RUSTSEC-2026-0338/0339/0340/0341/0342/0523/0524/0538 — pulled in only via `reqwest`'s disabled HTTP/3 feature, not compiled; `cargo tree -i` reports "nothing to print"); and `url` `Url::origin()` on `blob:` URLs (RUSTSEC-2026-0592 — Vaultic never calls `Url::origin()` and parses only controlled endpoint URLs); and `curve25519-dalek`'s AVX-512 scalar-multiplication bug (RUSTSEC-2026-0620 — the AVX-512/IFMA backend is not compiled on the stable default-target build, which uses the serial backend). `.github/workflows/audit.yml` **fails on any unwaived advisory** (`continue-on-error` removed). Re-verify the waiver list whenever deps change; remaining `cargo audit` output is non-failing warnings only (unmaintained/unsound/yanked transitive crates, e.g. `aes` yanked via `ctap-hid-fido2`).
@@ -108,7 +131,7 @@ cargo test --release         # 540 passing
 | 2 | TUI Mode (ratatui, vim keybindings, search, detail view, delete) | ✅ Complete |
 | 3 | Import/Export (Bitwarden, LastPass, 1Password, JSON, CSV, Encrypted) | ✅ Complete |
 | 4 | AI Analysis (Ollama) + HIBP Breach Checking | ✅ Complete |
-| 5 | FIDO2/YubiKey Structure | ✅ Complete (needs hardware to test) |
+| 5 | FIDO2/YubiKey unlock method (CTAP2 hmac-secret) | ✅ Implemented + CLI-wired; CI-verified via software authenticator, hardware via ignored suite only |
 | 6 | Shell Completions (bash/zsh/fish/powershell) | ✅ Complete |
 | 7 | Password History (tracking, listing, restore) | ✅ Complete |
 | 8 | Batch Operations (tag, delete, move, favorite) | ✅ Complete |
@@ -132,7 +155,9 @@ cargo test --release         # 540 passing
 
 | Module | Status | Lines | Description |
 |--------|--------|-------|-------------|
-| `cli` | COMPLETE | ~4800 | All CLI commands + sharing/identity/batch/history/credential/migrate/totp |
+| `cli` | COMPLETE | ~4800 | **Decomposed** into `args.rs` (clap types), `ui.rs` (output/prompts), `agent_bridge.rs`, and `handlers/*.rs` (one module per command group) — NOT a monolith. `main.rs` is a thin shim. |
+| `config` | COMPLETE | ~700 | Real settings module: `VaulticConfig`, `config get/set/list/unset/path`, CLI>env>file>default precedence, `0`=never clipboard |
+| `agent` | COMPLETE | ~1600 | Unix-socket daemon: protocol, server, client, state (read **and** write: add/edit/delete), mlock'd `LockedKey`, service install |
 | `tui` | COMPLETE | ~650 | Full ratatui TUI with vim keys |
 | `crypto` | COMPLETE | ~1200 | XChaCha20-Poly1305, Argon2id, key hierarchy |
 | `crypto/keys` | NEW | ~430 | VaultKey, KEK, UnlockMethod, VaultKeyring |
@@ -146,13 +171,13 @@ cargo test --release         # 540 passing
 | `models` | COMPLETE | ~250 | VaultEntry, SensitiveString, PasswordHistory |
 | `totp` | COMPLETE | ~650 | RFC 6238 TOTP generation, QR code scanning (PNG/JPEG), otpauth URI |
 | `gpg` | COMPLETE | ~350 | Sequoia OpenPGP integration |
-| `sharing` | COMPLETE | ~400 | X25519 key exchange, identity management, QR codes |
-| `fido2` | COMPLETE | ~300 | Structure ready (needs hardware) |
+| `sharing` | COMPLETE | ~400 | X25519 key exchange, sender-signature + recipient-authorization + expiry verification, bounded (512 KiB) decode, QR codes |
+| `fido2` | COMPLETE | ~300 | Real CTAP2 `hmac-secret` authenticator (`ctap.rs`) + always-compiled software authenticator (`authenticator.rs`) + keyring unlock (`unlock.rs`). Feature-gated (`--features fido2`). Software path CI-verified; hardware only via the ignored suite. |
 | `import` | COMPLETE | ~250 | Bitwarden, LastPass, 1Password |
 | `export` | COMPLETE | ~200 | JSON, CSV, encrypted backup |
 | `recovery` | COMPLETE | ~450 | BIP39 mnemonic, QR display, key wrapping |
 | `mcp` | NEW | ~500 | Model Context Protocol server for AI tool integration |
-| `tests` | COMPLETE | ~900 | 540 tests (unit, integration, doctests) |
+| `tests` | COMPLETE | ~900 | 432 passing on default `cargo test` (315 lib + 112 integration + 5 doc); + ignored PTY and hardware-FIDO2 suites |
 
 ---
 
@@ -243,7 +268,7 @@ vaultic tui --theme dracula
 | Command | Status | Notes |
 |---------|--------|-------|
 | `init` | ✅ WORKING | Creates vault + KDF params |
-| `unlock` | ✅ WORKING | Password + session creation |
+| `unlock` | ✅ WORKING | Password + session creation; `--fido2` uses a registered hardware key (requires `--features fido2`) |
 | `lock` | ✅ WORKING | Secure session destruction |
 | `status` | ✅ WORKING | Shows vault/session info |
 | `add` | ✅ WORKING | Full entry creation with tags, favorites, custom fields, notes, TOTP |
@@ -264,9 +289,10 @@ vaultic tui --theme dracula
 | `batch` | ✅ WORKING | Batch operations (tag, delete, move, favorite) |
 | `credential` | ✅ WORKING | Git credential helper integration |
 | `migrate` | ✅ WORKING | Migrate v1 vault to v2 with multi-method unlock |
-| `unlock-method` | ✅ WORKING | List, add, remove unlock methods |
+| `unlock-method` | ⚠️ PARTIAL | `list`, `add` (password/recovery/`yubikey` alias `fido2`, with `--force` lockout override), `test` work. **`remove` is a STUB** — prints "to be implemented" and changes nothing, so a FIDO2 key cannot yet be removed or made sole via the CLI. `add gpg` is also not implemented. |
 | `recovery` | ✅ WORKING | BIP39 recovery key (generate, verify, show, unlock) |
-| `share` | ✅ WORKING | Share entries with X25519 key exchange |
+| `config` | ✅ WORKING | `get`/`set`/`list`/`unset`/`path` over a fixed key set; honored everywhere with CLI>env>file>default precedence |
+| `share` | ✅ WORKING | `create` / `receive` (alias `open`) subcommand group: authenticated X25519 share with sender-signature + authorization + expiry verification; `--one-time`/`--expires` **not** enforced on offline artifacts |
 | `identity` | ✅ WORKING | Identity management (show, add, list, remove, export) |
 | `suggest` | ✅ WORKING | AI auto-tagging, analysis, breach checking |
 | `exec` | ✅ WORKING | Run commands with vault secrets as env vars |
@@ -279,11 +305,23 @@ vaultic tui --theme dracula
 ## Test Results (Latest)
 
 ```
-cargo test: 540 tests passing
-  - 249 lib tests (crypto, storage, models, migration, recovery, ai, totp, mcp)
-  - 227 bin tests (CLI parsing, commands)
-  - 59 integration tests (44 end-to-end + 15 agent protocol)
-  - 5 doctests (code examples in documentation)
+cargo test (default features): 432 passing, 1 ignored
+  - 315 lib tests (crypto, storage, models, migration, recovery, ai, totp,
+    mcp, config, fido2 software-authenticator path, cli parsing/handlers,
+    agent protocol/state) — the former "bin tests" are now here, since the
+    CLI decomposition moved them into the lib crate
+  -   0 bin tests (main.rs + the three extra binaries carry no #[test]s)
+  - 112 integration tests across 9 files:
+      agent_integration 28, at_rest_tamper 2, cli_e2e 7 (+1 ignored PTY),
+      config_endpoint_safety 3, config_precedence 14, fido2_hardware 0
+      (compiled only under --features fido2), fido2_unlock 5,
+      integration_tests 48, share_cli_tests 5
+  -   5 doctests (code examples in documentation)
+
+Ignored suites (do NOT run on default `cargo test`):
+  - cli_e2e: 1 PTY golden-master test (needs a TTY harness)
+  - fido2_hardware: 4 tests, --features fido2 only, require a physical
+    YubiKey: cargo test --features fido2 --test fido2_hardware -- --ignored
 
 cargo build --release: Success
 cargo clippy: No warnings
@@ -309,7 +347,8 @@ Local workflow test:
 ✓ exec       - Run commands with vault secrets as env vars
 ✓ shell-init - Generate shell integration scripts
 ✓ identity   - Identity management (show/add/list/remove/export)
-✓ share      - Secure entry sharing with X25519 key exchange
+✓ share      - share create / receive (alias open): authenticated X25519 share
+✓ config     - get/set/list/unset/path over the fixed key set
 ✓ totp scan  - QR code scanning from PNG/JPEG images
 ✓ totp show  - TOTP code display with countdown, copy, watch mode
 ✓ tui        - Full terminal UI with vim keys
@@ -326,18 +365,33 @@ Local workflow test:
 ### Core Implementation
 ```
 src/
-├── main.rs           # Entry point
+├── main.rs           # Thin shim → cli
 ├── lib.rs            # Module exports
-├── cli/mod.rs        # All CLI commands (~1800 lines)
-├── tui/mod.rs        # Full TUI implementation (~650 lines)
+├── cli/              # DECOMPOSED (no longer a single mod.rs monolith)
+│   ├── mod.rs        # Command dispatch / CommandCtx
+│   ├── args.rs       # clap arg + subcommand types
+│   ├── ui.rs         # Output / Prompts / clipboard helpers
+│   ├── agent_bridge.rs # Routes list/get/search/totp through the daemon
+│   └── handlers/     # One module per command group:
+│                     #   vault, entries, generate, audit, batch, credential,
+│                     #   recovery, identity, share, unlock_method, totp, ai,
+│                     #   transfer, misc (tui/config/completions)
+├── tui/mod.rs        # TUI implementation (~650 lines)
+├── config/mod.rs     # Real settings: VaulticConfig, precedence, config CLI
 ├── crypto/
 │   ├── mod.rs        # Encryption, KDF, password gen
 │   ├── keys.rs       # VaultKey, KEK, UnlockMethod, VaultKeyring
-│   ├── kek.rs        # KEK derivation functions
+│   ├── kek.rs        # KEK derivation (password, recovery, passkey-PRF)
 │   └── wrap.rs       # Key wrapping/unwrapping
 ├── storage/
 │   ├── mod.rs        # Sled DB operations
 │   └── keyring.rs    # Keyring persistence
+├── agent/            # vaultic-agent daemon internals:
+│   ├── protocol.rs   # Wire types (13 methods, capabilities, error codes)
+│   ├── server.rs     # Async socket server + dispatch
+│   ├── state.rs      # Unlocked state + add/edit/delete (server-authoritative)
+│   ├── client.rs     # Client used by the CLI bridge / GUI / MCP
+│   └── locked_key.rs # Best-effort mlock'd master key
 ├── mcp/
 │   ├── mod.rs        # MCP module root
 │   ├── server.rs     # ServerHandler implementation
@@ -349,8 +403,9 @@ src/
 ├── ai/mod.rs         # Ollama + HIBP integration
 ├── totp/mod.rs       # TOTP generation
 ├── gpg/mod.rs        # OpenPGP integration
-├── sharing/mod.rs    # E2E sharing
-├── fido2/mod.rs      # Hardware auth
+├── sharing/mod.rs    # E2E sharing (sign + authorize + expiry + bounded decode)
+├── fido2/            # CTAP2 authenticator (ctap.rs), software authenticator
+│                     #   (authenticator.rs), keyring unlock (unlock.rs)
 ├── import.rs         # Import parsers
 └── export.rs         # Export writers
 ```
@@ -388,11 +443,25 @@ Fully implemented with:
 
 ---
 
-## Remaining Work (Nice to Have)
+## Remaining Work
 
-### Optional Features
-1. **FIDO2 testing** - Requires YubiKey hardware for verification
-2. **Browser extension** - Chrome/Firefox integration
+### Known stubs / gaps (honest)
+1. **`unlock-method remove`** - stub; prints "to be implemented". A FIDO2 key
+   therefore cannot be removed or made the sole method via the CLI yet.
+2. **`unlock-method add gpg`** - not implemented ("Phase 5" placeholder).
+3. **Share `--one-time` / `--expires`** - not enforced on offline artifacts
+   (exported files / links); honored only for agent-mediated retrieval.
+4. **FIDO2 hardware** - the CTAP2 path is implemented and the software
+   authenticator is CI-verified, but a physical YubiKey is exercised only by
+   the `#[ignore]`d `fido2_hardware` suite. Hardware is NOT CI-verified.
+5. **CLI AI query** - `suggest --analyze` swallows an AI-backend failure
+   (`analyze_vault` drops the error and returns only rule-based suggestions),
+   so a dead Ollama endpoint prints "No issues found" and exits 0 rather than
+   surfacing the failure.
+
+### Optional Features (Nice to Have)
+1. **Browser extension** - Chrome/Firefox integration (protocol framing already
+   matches Chrome native messaging)
 
 ### Polish (Low Priority)
 1. Performance optimization for vaults with 10,000+ entries
@@ -493,8 +562,8 @@ rm -rf /tmp/test_vault
 
 ## Notes for Claude
 
-1. **100% feature complete** - All core features implemented and tested
-2. **540 tests passing** - Keep them green (249 lib + 227 bin + 59 integration + 5 doc)
+1. **Feature-rich, NOT "100% complete"** - the core workflow is fully functional and most features are implemented, but real gaps remain (see "Remaining Work": `unlock-method remove`/`add gpg` stubs, offline share one-time/expiry, FIDO2 hardware unverified in CI, swallowed CLI AI-query errors). Do not re-introduce "100% complete" language. **No external security audit has been performed.**
+2. **432 tests passing** on default `cargo test` - Keep them green (315 lib + 112 integration + 5 doc; + ignored PTY & hardware-FIDO2 suites)
 3. **CI/CD fully configured** - GitHub Actions with matrix builds for all features
 4. **TUI is fully working** - Tested and confirmed working by user
 5. **Session system works** - Don't recreate it
@@ -539,3 +608,15 @@ rm -rf /tmp/test_vault
 - SensitiveString uses `.expose()` to access inner value
 - All entries encrypted with XChaCha20-Poly1305
 - FIDO2 and GPG are optional features (require system deps)
+
+### Crypto honesty note (key hierarchy)
+- The data-encrypting key is **NOT** a random 256-bit value for a normal vault.
+  `vaultic init` derives the master key from the password via **Argon2id** and
+  uses it as the VaultKey, then wraps that key under a password KEK (identical
+  to what `migrate` produces). `VaultKey::generate()` (a random key) exists in
+  the type and is used by the FIDO2 round-trip tests, but the default/migrated
+  vault's VaultKey is the Argon2id-derived master key.
+- Per-method KEKs wrap the VaultKey in `keyring.json`: password
+  (Argon2id), recovery (BIP39), and FIDO2 (domain-separated KEK from the CTAP2
+  `hmac-secret` output). Standard KDF = 64 MiB / t3 / p4; `--high-security` =
+  256 MiB / t4 / p8.
