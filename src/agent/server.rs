@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use crate::agent::paths;
 use crate::agent::protocol::{
     read_frame_async, write_frame_async, AgentError, ErrorCode, Event, Frame, FramingError, Method,
-    PongView, Request, Response, ResponseBody, PROTOCOL_VERSION,
+    MutationResult, PongView, Request, Response, ResponseBody, PROTOCOL_VERSION,
 };
 use crate::agent::state::{AgentState, StateError};
 
@@ -296,6 +296,10 @@ async fn dispatch(state: &Arc<AgentState>, request: Request) -> ResponseBody {
         Method::Ping => ok_value(serde_json::to_value(PongView {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: PROTOCOL_VERSION,
+            // Advertised only because the write handlers below actually exist.
+            // A read-only daemon would omit this; clients detect write support
+            // by its presence rather than a PROTOCOL_VERSION bump.
+            capabilities: vec!["write".to_string()],
         })),
 
         Method::Status => ok_value(serde_json::to_value(state.status().await)),
@@ -344,6 +348,31 @@ async fn dispatch(state: &Arc<AgentState>, request: Request) -> ResponseBody {
         Method::Shutdown => ok_value(serde_json::to_value(
             serde_json::json!({"shutting_down": true}),
         )),
+
+        Method::AddEntry { entry } => {
+            // Audit: method + entry id only, never secret values.
+            tracing::info!(method = "add_entry", entry_id = %entry.id, "mutation");
+            match state.add_entry(entry).await {
+                Ok(id) => ok_value(serde_json::to_value(MutationResult { id })),
+                Err(e) => err_for(&e),
+            }
+        }
+
+        Method::EditEntry { entry } => {
+            tracing::info!(method = "edit_entry", entry_id = %entry.id, "mutation");
+            match state.edit_entry(entry).await {
+                Ok(id) => ok_value(serde_json::to_value(MutationResult { id })),
+                Err(e) => err_for(&e),
+            }
+        }
+
+        Method::DeleteEntry { id } => {
+            tracing::info!(method = "delete_entry", entry_id = %id, "mutation");
+            match state.delete_entry(id).await {
+                Ok(()) => ok_value(serde_json::to_value(serde_json::json!({"deleted": true}))),
+                Err(e) => err_for(&e),
+            }
+        }
     }
 }
 
@@ -361,10 +390,12 @@ fn err_for(e: &StateError) -> ResponseBody {
     let code = match e {
         StateError::Locked => ErrorCode::VaultLocked,
         StateError::NotFound(_) | StateError::NoTotpSecret(_) => ErrorCode::NotFound,
+        StateError::AlreadyExists(_) => ErrorCode::AlreadyExists,
         StateError::BadKey | StateError::BadKeyLength(_) | StateError::InvalidHex(_) => {
             ErrorCode::BadKey
         }
         StateError::VaultIo(_) => ErrorCode::VaultIo,
+        StateError::InvalidEntry(_) => ErrorCode::BadRequest,
     };
     ResponseBody::Error(AgentError {
         code,

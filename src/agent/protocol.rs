@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::models::{EntryType, PasswordStrength, SearchFilter};
+use crate::models::{EntryType, PasswordStrength, SearchFilter, VaultEntry};
 
 /// Bumped whenever the wire format changes in a backwards-incompatible way.
 /// Clients send their version in `ping`; daemons that disagree refuse the
@@ -34,6 +34,13 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// One wire frame. Either a client `request`, a daemon `response`, or a
 /// daemon-pushed `event`.
+///
+/// The `Request` variant is the largest because the `add_entry`/`edit_entry`
+/// methods carry a full `VaultEntry` by design — that payload is the whole
+/// point of the write protocol. Every frame is serialized to JSON and crosses
+/// a socket, so boxing to shrink the in-memory enum would only add a heap
+/// allocation without any wire benefit; we accept the size skew instead.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
@@ -110,6 +117,22 @@ pub enum Method {
     /// emits a `Shutdown` event to all connected clients and unbinds the
     /// socket. Same peer-cred protection as every other method.
     Shutdown,
+
+    /// Add a new entry to the unlocked vault. The daemon validates the entry
+    /// (non-empty name, parseable TOTP secret, etc.) and persists it. Returns
+    /// `MutationResult { id }` with the id of the stored entry so a client can
+    /// select the new row. Requires an unlocked vault.
+    AddEntry { entry: VaultEntry },
+
+    /// Replace an existing entry (matched by `entry.id`) in the unlocked vault.
+    /// Same validation as `AddEntry`. Returns `MutationResult { id }`. Errors
+    /// with `not_found` if no entry has that id. Requires an unlocked vault.
+    EditEntry { entry: VaultEntry },
+
+    /// Delete one entry by id from the unlocked vault. Replies with the
+    /// `{"deleted": true}` json shape on success. Errors with `not_found` if
+    /// the id is absent. Requires an unlocked vault.
+    DeleteEntry { id: Uuid },
 }
 
 // ============ Responses ============
@@ -156,6 +179,12 @@ pub enum ErrorCode {
     NotImplemented,
     /// Client and daemon disagree on protocol version.
     ProtocolMismatch,
+    /// A mutation would create an entry that conflicts with an existing one
+    /// (e.g. an `add_entry` whose id is already present in the vault).
+    AlreadyExists,
+    /// The request was well-formed on the wire but failed validation: an
+    /// empty entry name, an unparseable TOTP secret, or similar.
+    BadRequest,
 }
 
 // ============ Events ============
@@ -215,11 +244,27 @@ pub struct StatusView {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Reply payload for `AddEntry` / `EditEntry`.
+///
+/// Carries the id of the affected entry so a client can select/highlight the
+/// row it just mutated. `DeleteEntry` does not use this — it replies with the
+/// ad-hoc `{"deleted": true}` json shape instead.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MutationResult {
+    pub id: Uuid,
+}
+
 /// Reply payload for `Ping`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PongView {
     pub agent_version: String,
     pub protocol_version: u32,
+    /// Additive capability advertisement. A new client detects an old
+    /// read-only daemon by the ABSENCE of `"write"` here, without bumping
+    /// `PROTOCOL_VERSION`. Daemons that support mutations
+    /// (`add_entry`/`edit_entry`/`delete_entry`) include `"write"`.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 // ============ Framing ============
@@ -553,6 +598,154 @@ mod tests {
         let frame = make_request(Method::Shutdown);
         let json = serde_json::to_value(&frame).unwrap();
         assert_eq!(json["method"], "shutdown");
+    }
+
+    fn sample_entry() -> VaultEntry {
+        VaultEntry::new("Example", EntryType::Password)
+    }
+
+    #[test]
+    fn frame_roundtrip_add_entry() {
+        let entry = sample_entry();
+        let id = entry.id;
+        let frame = make_request(Method::AddEntry { entry });
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &frame).unwrap();
+        let read = read_frame(&mut Cursor::new(&buf)).unwrap().unwrap();
+        match read {
+            Frame::Request(Request {
+                method: Method::AddEntry { entry },
+                ..
+            }) => {
+                assert_eq!(entry.id, id);
+                assert_eq!(entry.name, "Example");
+            }
+            other => panic!("expected add_entry, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn frame_roundtrip_edit_entry() {
+        let entry = sample_entry();
+        let id = entry.id;
+        let frame = make_request(Method::EditEntry { entry });
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &frame).unwrap();
+        let read = read_frame(&mut Cursor::new(&buf)).unwrap().unwrap();
+        match read {
+            Frame::Request(Request {
+                method: Method::EditEntry { entry },
+                ..
+            }) => assert_eq!(entry.id, id),
+            other => panic!("expected edit_entry, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn frame_roundtrip_delete_entry() {
+        let id = Uuid::new_v4();
+        let frame = make_request(Method::DeleteEntry { id });
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &frame).unwrap();
+        let read = read_frame(&mut Cursor::new(&buf)).unwrap().unwrap();
+        match read {
+            Frame::Request(Request {
+                method: Method::DeleteEntry { id: got },
+                ..
+            }) => assert_eq!(got, id),
+            other => panic!("expected delete_entry, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn json_shape_write_methods_tagged() {
+        let add = make_request(Method::AddEntry {
+            entry: sample_entry(),
+        });
+        let add_json = serde_json::to_value(&add).unwrap();
+        assert_eq!(add_json["method"], "add_entry");
+        assert_eq!(add_json["params"]["entry"]["name"], "Example");
+
+        let edit = make_request(Method::EditEntry {
+            entry: sample_entry(),
+        });
+        let edit_json = serde_json::to_value(&edit).unwrap();
+        assert_eq!(edit_json["method"], "edit_entry");
+        assert!(edit_json["params"]["entry"].is_object());
+
+        let id = Uuid::new_v4();
+        let del = make_request(Method::DeleteEntry { id });
+        let del_json = serde_json::to_value(&del).unwrap();
+        assert_eq!(del_json["method"], "delete_entry");
+        assert_eq!(del_json["params"]["id"], serde_json::json!(id));
+    }
+
+    #[test]
+    fn json_shape_mutation_result_carries_id() {
+        let id = Uuid::new_v4();
+        let v = serde_json::to_value(MutationResult { id }).unwrap();
+        assert_eq!(v["id"], serde_json::json!(id));
+    }
+
+    #[test]
+    fn delete_result_roundtrips_through_frame_layer() {
+        // DeleteEntry reuses the ad-hoc {"deleted": true} json shape, mirroring
+        // the existing Lock/Unlock responses. Exercise the REAL serialization
+        // path — wrap it in the same ResponseBody::Result the server emits and
+        // round-trip it through write_frame/read_frame — rather than asserting
+        // a bare local literal (which proved nothing about the wire format).
+        let frame = Frame::Response(Response {
+            id: Uuid::nil(),
+            body: ResponseBody::Result(serde_json::json!({ "deleted": true })),
+        });
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &frame).unwrap();
+        let read = read_frame(&mut Cursor::new(&buf)).unwrap().unwrap();
+        match read {
+            Frame::Response(Response {
+                body: ResponseBody::Result(v),
+                ..
+            }) => assert_eq!(v["deleted"], true),
+            other => panic!("expected delete result, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn json_shape_new_error_codes_stable() {
+        for (code, expected) in [
+            (ErrorCode::AlreadyExists, "already_exists"),
+            (ErrorCode::BadRequest, "bad_request"),
+        ] {
+            let v = serde_json::to_value(code).unwrap();
+            assert_eq!(v.as_str(), Some(expected), "code {:?}", code);
+        }
+    }
+
+    #[test]
+    fn json_shape_pong_has_capabilities() {
+        let pong = PongView {
+            agent_version: "2.3.3".into(),
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: vec!["write".into()],
+        };
+        let v = serde_json::to_value(&pong).unwrap();
+        let caps = v["capabilities"].as_array().expect("capabilities array");
+        assert!(caps.iter().any(|c| c == "write"));
+        // Protocol version must stay 1: write capability is detected via the
+        // additive field, not a version bump.
+        assert_eq!(v["protocol_version"], 1);
+    }
+
+    #[test]
+    fn pong_capabilities_defaults_when_absent() {
+        // An old read-only daemon won't emit the field; a new client must still
+        // deserialize its pong (serde default -> empty, i.e. no "write").
+        let json = serde_json::json!({
+            "agent_version": "2.0.0",
+            "protocol_version": 1,
+        });
+        let pong: PongView = serde_json::from_value(json).unwrap();
+        assert!(pong.capabilities.is_empty());
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::agent::locked_key::LockedMasterKey;
 use crate::agent::protocol::{EntrySummary, StatusView, TotpView};
-use crate::models::{SearchFilter, VaultEntry};
+use crate::models::{PasswordHistoryEntry, SearchFilter, VaultEntry};
 use crate::storage::VaultStorage;
 
 /// How long the daemon stays unlocked without activity. Mirrors the existing
@@ -33,6 +33,9 @@ pub enum StateError {
     #[error("entry {0} not found")]
     NotFound(Uuid),
 
+    #[error("entry {0} already exists")]
+    AlreadyExists(Uuid),
+
     #[error("entry {0} has no totp_secret")]
     NoTotpSecret(Uuid),
 
@@ -47,6 +50,9 @@ pub enum StateError {
 
     #[error("derived_key_hex must decode to exactly 32 bytes (got {0})")]
     BadKeyLength(usize),
+
+    #[error("invalid entry: {0}")]
+    InvalidEntry(String),
 }
 
 pub type StateResult<T> = Result<T, StateError>;
@@ -236,6 +242,132 @@ impl AgentState {
         Ok(summaries)
     }
 
+    /// Add a new entry to the unlocked vault. Replicates the CLI `add` write
+    /// path exactly so a mutation over the socket is byte-equivalent to a
+    /// local one: non-empty name, parseable TOTP secret (if present), and
+    /// `updated_at` stamped to now. Persists via `storage.add_entry` (which
+    /// bumps the vault's entry_count). Resets the inactivity timer. Returns
+    /// the stored entry's id.
+    pub async fn add_entry(&self, mut entry: VaultEntry) -> StateResult<Uuid> {
+        let mut inner = self.inner.lock().await;
+        let open = inner.open.as_ref().ok_or(StateError::Locked)?;
+
+        if entry.name.trim().is_empty() {
+            return Err(StateError::InvalidEntry(
+                "entry name cannot be empty".to_string(),
+            ));
+        }
+        if let Some(ref secret) = entry.totp_secret {
+            crate::totp::Totp::new(secret.expose())
+                .map_err(|e| StateError::InvalidEntry(format!("invalid totp secret: {}", e)))?;
+        }
+        entry.updated_at = Utc::now();
+
+        let id = entry.id;
+        let mut storage = open.open_storage()?;
+        // Reject a collision with an existing id rather than blindly
+        // overwriting it (and bumping entry_count for a non-insert). A real
+        // `add` always carries a fresh UUID, so a clash means a forged or
+        // replayed request.
+        if storage
+            .get_entry(&id)
+            .map_err(|e| StateError::VaultIo(e.to_string()))?
+            .is_some()
+        {
+            return Err(StateError::AlreadyExists(id));
+        }
+        storage
+            .add_entry(&entry)
+            .map_err(|e| StateError::VaultIo(e.to_string()))?;
+        inner.expires_at = Some(self.compute_expiry());
+        Ok(id)
+    }
+
+    /// Replace an existing entry (matched by `entry.id`) in the unlocked
+    /// vault. Fully SERVER-AUTHORITATIVE: the wire carries a whole
+    /// `VaultEntry`, so every server-managed field (`id`, `created_at`,
+    /// `last_accessed`, `password_strength`, `password_history`,
+    /// `password_changed_at`) is overwritten from the stored entry — a client
+    /// can only change user-editable fields. The daemon then archives the old
+    /// password into `password_history` and stamps `password_changed_at` iff
+    /// the password changed, mirroring the CLI `edit` path so a client cannot
+    /// forge or skip history. `updated_at` is stamped to now. Same name/TOTP
+    /// validation as `add_entry`. Resets the inactivity timer.
+    pub async fn edit_entry(&self, mut entry: VaultEntry) -> StateResult<Uuid> {
+        let mut inner = self.inner.lock().await;
+        let open = inner.open.as_ref().ok_or(StateError::Locked)?;
+
+        if entry.name.trim().is_empty() {
+            return Err(StateError::InvalidEntry(
+                "entry name cannot be empty".to_string(),
+            ));
+        }
+        if let Some(ref secret) = entry.totp_secret {
+            crate::totp::Totp::new(secret.expose())
+                .map_err(|e| StateError::InvalidEntry(format!("invalid totp secret: {}", e)))?;
+        }
+
+        let storage = open.open_storage()?;
+        let stored = storage
+            .get_entry(&entry.id)
+            .map_err(|e| StateError::VaultIo(e.to_string()))?
+            .ok_or(StateError::NotFound(entry.id))?;
+
+        // SERVER-AUTHORITATIVE: the wire carries a WHOLE `VaultEntry`, so a
+        // client could otherwise forge server-managed fields. Overwrite every
+        // one of them from the STORED entry; only user-editable fields (name,
+        // username, password, url, notes, custom_fields, tags, favorite,
+        // folder, totp_secret, entry_type, rotation_days, shared_with,
+        // ssh_key_data, env_mappings) survive from the incoming entry. This
+        // mirrors the CLI `edit` path, which mutates a loaded stored entry and
+        // never touches these fields. Note `password_strength` is deliberately
+        // preserved (not recomputed) because the CLI edit path leaves it
+        // untouched — preserving it keeps the write byte-identical.
+        entry.id = stored.id;
+        entry.created_at = stored.created_at;
+        entry.last_accessed = stored.last_accessed;
+        entry.password_strength = stored.password_strength;
+        entry.password_history = stored.password_history.clone();
+        entry.password_changed_at = stored.password_changed_at;
+
+        // Password archival, exactly as the CLI `edit` path does it: if the
+        // stored entry carried a password and the incoming password differs
+        // (or was removed), push the OLD password into history and stamp the
+        // change time. Client-supplied history/timestamps are never trusted.
+        if let Some(ref old_password) = stored.password {
+            let differs = match &entry.password {
+                Some(new_password) => new_password.expose() != old_password.expose(),
+                None => true,
+            };
+            if differs {
+                entry.password_history.push(PasswordHistoryEntry {
+                    password: old_password.clone(),
+                    changed_at: Utc::now(),
+                });
+                entry.password_changed_at = Some(Utc::now());
+            }
+        }
+
+        entry.updated_at = Utc::now();
+
+        let id = entry.id;
+        storage.update_entry(&entry).map_err(map_not_found(id))?;
+        inner.expires_at = Some(self.compute_expiry());
+        Ok(id)
+    }
+
+    /// Delete one entry by id from the unlocked vault. Maps a missing id to
+    /// `NotFound`. Persists via `storage.delete_entry` (which decrements the
+    /// vault's entry_count). Resets the inactivity timer.
+    pub async fn delete_entry(&self, id: Uuid) -> StateResult<()> {
+        let mut inner = self.inner.lock().await;
+        let open = inner.open.as_ref().ok_or(StateError::Locked)?;
+        let mut storage = open.open_storage()?;
+        storage.delete_entry(&id).map_err(map_not_found(id))?;
+        inner.expires_at = Some(self.compute_expiry());
+        Ok(())
+    }
+
     /// Returns `true` if the inactivity timer has elapsed and the daemon
     /// should auto-lock. Caller is responsible for calling `lock()` if so
     /// (and emitting the `SessionExpired` event).
@@ -283,6 +415,17 @@ fn decode_key_hex(s: &str) -> StateResult<Zeroizing<[u8; 32]>> {
         out[i] = byte;
     }
     Ok(out)
+}
+
+/// Build a closure that maps a storage `NotFound` to the protocol-level
+/// `StateError::NotFound(id)` and everything else to a generic `VaultIo`.
+/// Used by the mutation methods so a vanished entry surfaces as the stable
+/// `not_found` error code rather than an opaque IO string.
+fn map_not_found(id: Uuid) -> impl Fn(crate::storage::StorageError) -> StateError {
+    move |e| match e {
+        crate::storage::StorageError::NotFound(_) => StateError::NotFound(id),
+        other => StateError::VaultIo(other.to_string()),
+    }
 }
 
 /// Map `VaultStorage::unlock` errors to either `BadKey` (the typical case —
