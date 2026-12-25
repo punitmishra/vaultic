@@ -33,6 +33,9 @@ pub enum StateError {
     #[error("entry {0} not found")]
     NotFound(Uuid),
 
+    #[error("entry {0} already exists")]
+    AlreadyExists(Uuid),
+
     #[error("entry {0} has no totp_secret")]
     NoTotpSecret(Uuid),
 
@@ -262,6 +265,17 @@ impl AgentState {
 
         let id = entry.id;
         let mut storage = open.open_storage()?;
+        // Reject a collision with an existing id rather than blindly
+        // overwriting it (and bumping entry_count for a non-insert). A real
+        // `add` always carries a fresh UUID, so a clash means a forged or
+        // replayed request.
+        if storage
+            .get_entry(&id)
+            .map_err(|e| StateError::VaultIo(e.to_string()))?
+            .is_some()
+        {
+            return Err(StateError::AlreadyExists(id));
+        }
         storage
             .add_entry(&entry)
             .map_err(|e| StateError::VaultIo(e.to_string()))?;
@@ -270,12 +284,14 @@ impl AgentState {
     }
 
     /// Replace an existing entry (matched by `entry.id`) in the unlocked
-    /// vault. SERVER-AUTHORITATIVE on password history: the daemon loads the
-    /// stored entry and, if it had a password that differs from the incoming
-    /// one, archives the old password into `password_history` and stamps
-    /// `password_changed_at` — mirroring the CLI `edit` path so a client
-    /// cannot forge or skip history. `created_at` is preserved from the
-    /// stored entry; `updated_at` is stamped to now. Same name/TOTP
+    /// vault. Fully SERVER-AUTHORITATIVE: the wire carries a whole
+    /// `VaultEntry`, so every server-managed field (`id`, `created_at`,
+    /// `last_accessed`, `password_strength`, `password_history`,
+    /// `password_changed_at`) is overwritten from the stored entry — a client
+    /// can only change user-editable fields. The daemon then archives the old
+    /// password into `password_history` and stamps `password_changed_at` iff
+    /// the password changed, mirroring the CLI `edit` path so a client cannot
+    /// forge or skip history. `updated_at` is stamped to now. Same name/TOTP
     /// validation as `add_entry`. Resets the inactivity timer.
     pub async fn edit_entry(&self, mut entry: VaultEntry) -> StateResult<Uuid> {
         let mut inner = self.inner.lock().await;
@@ -297,9 +313,27 @@ impl AgentState {
             .map_err(|e| StateError::VaultIo(e.to_string()))?
             .ok_or(StateError::NotFound(entry.id))?;
 
-        // Server-authoritative password history: if the stored entry carried a
-        // password and the incoming password differs (or was removed), archive
-        // the old one and stamp the change time.
+        // SERVER-AUTHORITATIVE: the wire carries a WHOLE `VaultEntry`, so a
+        // client could otherwise forge server-managed fields. Overwrite every
+        // one of them from the STORED entry; only user-editable fields (name,
+        // username, password, url, notes, custom_fields, tags, favorite,
+        // folder, totp_secret, entry_type, rotation_days, shared_with,
+        // ssh_key_data, env_mappings) survive from the incoming entry. This
+        // mirrors the CLI `edit` path, which mutates a loaded stored entry and
+        // never touches these fields. Note `password_strength` is deliberately
+        // preserved (not recomputed) because the CLI edit path leaves it
+        // untouched — preserving it keeps the write byte-identical.
+        entry.id = stored.id;
+        entry.created_at = stored.created_at;
+        entry.last_accessed = stored.last_accessed;
+        entry.password_strength = stored.password_strength;
+        entry.password_history = stored.password_history.clone();
+        entry.password_changed_at = stored.password_changed_at;
+
+        // Password archival, exactly as the CLI `edit` path does it: if the
+        // stored entry carried a password and the incoming password differs
+        // (or was removed), push the OLD password into history and stamp the
+        // change time. Client-supplied history/timestamps are never trusted.
         if let Some(ref old_password) = stored.password {
             let differs = match &entry.password {
                 Some(new_password) => new_password.expose() != old_password.expose(),
@@ -314,7 +348,6 @@ impl AgentState {
             }
         }
 
-        entry.created_at = stored.created_at;
         entry.updated_at = Utc::now();
 
         let id = entry.id;

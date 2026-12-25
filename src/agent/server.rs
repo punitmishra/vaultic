@@ -349,20 +349,30 @@ async fn dispatch(state: &Arc<AgentState>, request: Request) -> ResponseBody {
             serde_json::json!({"shutting_down": true}),
         )),
 
-        Method::AddEntry { entry } => match state.add_entry(entry).await {
-            Ok(id) => ok_value(serde_json::to_value(MutationResult { id })),
-            Err(e) => err_for(&e),
-        },
+        Method::AddEntry { entry } => {
+            // Audit: method + entry id only, never secret values.
+            tracing::info!(method = "add_entry", entry_id = %entry.id, "mutation");
+            match state.add_entry(entry).await {
+                Ok(id) => ok_value(serde_json::to_value(MutationResult { id })),
+                Err(e) => err_for(&e),
+            }
+        }
 
-        Method::EditEntry { entry } => match state.edit_entry(entry).await {
-            Ok(id) => ok_value(serde_json::to_value(MutationResult { id })),
-            Err(e) => err_for(&e),
-        },
+        Method::EditEntry { entry } => {
+            tracing::info!(method = "edit_entry", entry_id = %entry.id, "mutation");
+            match state.edit_entry(entry).await {
+                Ok(id) => ok_value(serde_json::to_value(MutationResult { id })),
+                Err(e) => err_for(&e),
+            }
+        }
 
-        Method::DeleteEntry { id } => match state.delete_entry(id).await {
-            Ok(()) => ok_value(serde_json::to_value(serde_json::json!({"deleted": true}))),
-            Err(e) => err_for(&e),
-        },
+        Method::DeleteEntry { id } => {
+            tracing::info!(method = "delete_entry", entry_id = %id, "mutation");
+            match state.delete_entry(id).await {
+                Ok(()) => ok_value(serde_json::to_value(serde_json::json!({"deleted": true}))),
+                Err(e) => err_for(&e),
+            }
+        }
     }
 }
 
@@ -380,6 +390,7 @@ fn err_for(e: &StateError) -> ResponseBody {
     let code = match e {
         StateError::Locked => ErrorCode::VaultLocked,
         StateError::NotFound(_) | StateError::NoTotpSecret(_) => ErrorCode::NotFound,
+        StateError::AlreadyExists(_) => ErrorCode::AlreadyExists,
         StateError::BadKey | StateError::BadKeyLength(_) | StateError::InvalidHex(_) => {
             ErrorCode::BadKey
         }

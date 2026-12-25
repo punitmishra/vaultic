@@ -15,7 +15,7 @@ use vaultic::agent::protocol::{
 };
 use vaultic::agent::{serve, ServerConfig};
 use vaultic::crypto::MasterKey;
-use vaultic::models::{EntryType, KdfParams, SensitiveString, VaultEntry};
+use vaultic::models::{EntryType, KdfParams, PasswordStrength, SensitiveString, VaultEntry};
 use vaultic::storage::VaultStorage;
 
 /// The fixture GitHub entry's original password. Several write-path tests
@@ -775,5 +775,103 @@ async fn edit_over_socket_matches_cli_write_path_on_disk() {
     assert!(on_disk.updated_at >= on_disk.created_at);
 
     drop(storage);
+    h.shutdown().await;
+}
+
+/// Negative test for the authz-integrity fix: a malicious client sends a whole
+/// `VaultEntry` over `EditEntry` with `password_history` cleared and
+/// `created_at` / `password_changed_at` forged to bogus values. The daemon must
+/// IGNORE all three client-supplied server-managed fields and keep its own:
+/// `created_at` preserved from disk, the OLD password archived into history
+/// despite the client clearing it, and `password_changed_at` stamped by the
+/// server (not the forgery). Verified by reopening the vault directly on disk.
+#[tokio::test]
+async fn edit_cannot_forge_server_managed_fields() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let id = h.sample_entry_id;
+    let mut edited = fetch_entry(&h, &mut s, id).await;
+    let created_at_original = edited.created_at;
+
+    // A distinct, bogus timestamp lifted from a different entry so we don't
+    // need to construct one (chrono isn't a dev-dependency).
+    let bogus_ts = fetch_entry(&h, &mut s, h.totp_entry_id).await.created_at;
+    assert_ne!(
+        bogus_ts, created_at_original,
+        "need a distinct bogus timestamp for the forgery"
+    );
+
+    // Change the password (so archival must fire) AND forge every
+    // server-managed field a client could try to tamper with.
+    edited.password = Some(SensitiveString::new("rotated-despite-forgery"));
+    edited.password_history.clear(); // client tries to drop its history
+    edited.created_at = bogus_ts; // client forges the creation time
+    edited.password_changed_at = Some(bogus_ts); // client forges the change time
+    edited.password_strength = Some(PasswordStrength::VeryStrong); // forged
+    expect_result(h.rpc(&mut s, Method::EditEntry { entry: edited }).await);
+
+    // Reopen the vault directly — the daemon holds no sled handle between ops.
+    let key = MasterKey::from_bytes(TEST_KEY_BYTES);
+    let mut storage = VaultStorage::open(&h.vault_path).expect("open vault directly");
+    storage.unlock(&key).expect("unlock directly");
+    let on_disk = storage.get_entry(&id).expect("get").expect("exists");
+
+    // New password persisted (the user-editable change DID take effect).
+    assert_eq!(
+        on_disk.password.as_ref().unwrap().expose(),
+        "rotated-despite-forgery"
+    );
+    // created_at is the STORED one, not the client's forgery.
+    assert_eq!(on_disk.created_at, created_at_original);
+    assert_ne!(on_disk.created_at, bogus_ts);
+    // History is server-authoritative: the OLD password archived exactly once,
+    // even though the client sent an empty history.
+    assert_eq!(on_disk.password_history.len(), 1);
+    assert_eq!(
+        on_disk.password_history[0].password.expose(),
+        FIXTURE_GITHUB_PASSWORD
+    );
+    // password_changed_at is server-stamped, NOT the forged value.
+    assert!(on_disk.password_changed_at.is_some());
+    assert_ne!(on_disk.password_changed_at, Some(bogus_ts));
+    // password_strength preserved from stored (None), not the forged VeryStrong.
+    assert!(on_disk.password_strength.is_none());
+
+    drop(storage);
+    h.shutdown().await;
+}
+
+/// `AddEntry` with an id that already exists must be rejected with
+/// `AlreadyExists` and must NOT overwrite the entry or bump `entry_count`.
+#[tokio::test]
+async fn add_entry_with_duplicate_id_errors_and_leaves_count() {
+    let h = DaemonHarness::boot().await;
+    let mut s = h.connect().await;
+    unlock(&h, &mut s).await;
+
+    let before = status_count(&h, &mut s).await;
+
+    // Reuse an existing entry's id — a real `add` always has a fresh UUID.
+    let mut entry = new_password_entry("Clone", "p");
+    entry.id = h.sample_entry_id;
+    let code = expect_error(h.rpc(&mut s, Method::AddEntry { entry }).await);
+    assert_eq!(code, ErrorCode::AlreadyExists);
+
+    // Count unchanged: no blind overwrite, no bogus increment.
+    assert_eq!(status_count(&h, &mut s).await, before);
+
+    // And the original entry is untouched.
+    let got = expect_result(
+        h.rpc(
+            &mut s,
+            Method::GetEntry {
+                id: h.sample_entry_id,
+            },
+        )
+        .await,
+    );
+    assert_eq!(got["name"], "GitHub");
     h.shutdown().await;
 }
