@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use chrono::{DateTime, Duration, Utc};
 use flate2::read::DeflateDecoder;
@@ -16,6 +17,14 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{Cipher, MasterKey};
+
+pub mod keychain;
+use keychain::{KeyringSecretProvider, SessionSecretProvider};
+
+/// Session file format version: machine-derived key only (legacy derivation).
+const SESSION_VERSION_MACHINE_ONLY: u8 = 0x01;
+/// Session file format version: keychain-secret mixed with the machine key.
+const SESSION_VERSION_KEYCHAIN_MIXED: u8 = 0x02;
 
 /// Session errors
 #[derive(Debug, Error)]
@@ -66,12 +75,26 @@ impl Drop for SessionData {
 /// Lightweight session manager
 pub struct SessionManager {
     session_path: PathBuf,
+    /// Machine-stable, locally recomputable binding key (§3.3). Used alone for
+    /// v1 sessions and as the HKDF salt for v2 sessions.
     machine_key: [u8; 32],
+    /// Non-recomputable OS-held secret. `Some` => write/read v2 (keychain-mixed)
+    /// sessions; `None` => fall back to v1 (machine-only).
+    keychain_secret: Option<[u8; 32]>,
 }
 
 impl SessionManager {
-    /// Create a new session manager
+    /// Create a new session manager using the real OS keychain backend.
     pub fn new() -> SessionResult<Self> {
+        Self::with_provider(&KeyringSecretProvider)
+    }
+
+    /// Create a session manager with an explicit secret provider.
+    ///
+    /// Production code uses [`SessionManager::new`]; tests inject a fake
+    /// provider to exercise both the keychain-present and keychain-absent
+    /// branches deterministically.
+    pub fn with_provider(provider: &dyn SessionSecretProvider) -> SessionResult<Self> {
         let vaultic_dir = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".vaultic");
@@ -81,10 +104,16 @@ impl SessionManager {
 
         let session_path = vaultic_dir.join(".session");
         let machine_key = derive_machine_key();
+        let keychain_secret = provider.get_or_create();
+
+        if keychain_secret.is_none() {
+            warn_keychain_fallback_once();
+        }
 
         Ok(Self {
             session_path,
             machine_key,
+            keychain_secret,
         })
     }
 
@@ -113,14 +142,71 @@ impl SessionManager {
         // Compress (still plaintext — decompresses back to the key).
         let compressed = Zeroizing::new(compress(&json)?);
 
-        // Encrypt
-        let cipher = Cipher::new(&self.machine_key);
+        // Pick the derivation: keychain-mixed (v2) when a secret is available,
+        // else machine-only (v1). The 1-byte version header lets `load`/`info`
+        // select the matching derivation for in-flight/older sessions.
+        let (version, session_key) = match &self.keychain_secret {
+            Some(secret) => (
+                SESSION_VERSION_KEYCHAIN_MIXED,
+                derive_session_key_v2(secret, &self.machine_key),
+            ),
+            None => (
+                SESSION_VERSION_MACHINE_ONLY,
+                Zeroizing::new(self.machine_key),
+            ),
+        };
+
+        // Encrypt (DEFLATE + XChaCha20-Poly1305 unchanged).
+        let cipher = Cipher::new(&session_key);
         let encrypted = cipher.encrypt(&compressed)?;
 
+        // Prepend the 1-byte version header BEFORE the nonce.
+        let mut out = Vec::with_capacity(1 + encrypted.len());
+        out.push(version);
+        out.extend_from_slice(&encrypted);
+
         // Write with restrictive permissions
-        write_secure(&self.session_path, &encrypted)?;
+        write_secure(&self.session_path, &out)?;
 
         Ok(())
+    }
+
+    /// Decrypt a raw session file, selecting the derivation from its version
+    /// header. Falls back to the legacy headerless (machine-only) layout so
+    /// sessions written before the header existed still parse during the
+    /// 15-minute migration window. Authenticated decryption makes a wrong
+    /// interpretation fail cleanly rather than return garbage.
+    fn decrypt_session(&self, raw: &[u8]) -> SessionResult<Zeroizing<Vec<u8>>> {
+        if raw.is_empty() {
+            return Err(SessionError::Corrupted);
+        }
+
+        match raw[0] {
+            SESSION_VERSION_KEYCHAIN_MIXED => {
+                // v2 requires the keychain secret; without it the session is
+                // simply not recoverable (treated as a lock).
+                if let Some(secret) = &self.keychain_secret {
+                    let key = derive_session_key_v2(secret, &self.machine_key);
+                    if let Ok(pt) = Cipher::new(&key).decrypt(&raw[1..]) {
+                        return Ok(Zeroizing::new(pt));
+                    }
+                }
+            }
+            SESSION_VERSION_MACHINE_ONLY => {
+                if let Ok(pt) = Cipher::new(&self.machine_key).decrypt(&raw[1..]) {
+                    return Ok(Zeroizing::new(pt));
+                }
+            }
+            _ => {}
+        }
+
+        // Legacy headerless fallback: the whole buffer is nonce+ciphertext under
+        // the machine key (pre-header sessions, or a header byte that failed to
+        // decrypt — e.g. a coincidental leading nonce byte on an old file).
+        Cipher::new(&self.machine_key)
+            .decrypt(raw)
+            .map(Zeroizing::new)
+            .map_err(|_| SessionError::Corrupted)
     }
 
     /// Load existing session, returns (vault_path, master_key) if valid
@@ -129,12 +215,7 @@ impl SessionManager {
         let encrypted = fs::read(&self.session_path).map_err(|_| SessionError::NotFound)?;
 
         // Decrypt (yields the compressed plaintext — zeroize on drop).
-        let cipher = Cipher::new(&self.machine_key);
-        let compressed = Zeroizing::new(
-            cipher
-                .decrypt(&encrypted)
-                .map_err(|_| SessionError::Corrupted)?,
-        );
+        let compressed = self.decrypt_session(&encrypted)?;
 
         // Decompress (plaintext containing the key — zeroize on drop).
         let json = Zeroizing::new(decompress(&compressed)?);
@@ -184,8 +265,7 @@ impl SessionManager {
     /// Get session info without exposing the key
     pub fn info(&self) -> Option<SessionInfo> {
         let encrypted = fs::read(&self.session_path).ok()?;
-        let cipher = Cipher::new(&self.machine_key);
-        let compressed = Zeroizing::new(cipher.decrypt(&encrypted).ok()?);
+        let compressed = self.decrypt_session(&encrypted).ok()?;
         let json = Zeroizing::new(decompress(&compressed).ok()?);
         let session: SessionData = serde_json::from_slice(&json).ok()?;
 
@@ -205,6 +285,9 @@ impl SessionManager {
 impl Drop for SessionManager {
     fn drop(&mut self) {
         self.machine_key.zeroize();
+        if let Some(secret) = self.keychain_secret.as_mut() {
+            secret.zeroize();
+        }
     }
 }
 
@@ -221,6 +304,39 @@ impl SessionInfo {
     pub fn minutes_remaining(&self) -> i64 {
         (self.expires_at - Utc::now()).num_minutes().max(0)
     }
+}
+
+/// Derive the v2 (keychain-mixed) session key.
+///
+/// `HKDF-SHA256(ikm = keychain_secret, salt = machine_key, info =
+/// "vaultic-session-v2")`. Both inputs are required: the OS-held secret
+/// (non-recomputable from a disk image) AND the machine binding. A stolen disk
+/// image alone, lacking the keychain secret, cannot reconstruct this key.
+fn derive_session_key_v2(
+    keychain_secret: &[u8; 32],
+    machine_key: &[u8; 32],
+) -> Zeroizing<[u8; 32]> {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+
+    let hk = Hkdf::<Sha256>::new(Some(machine_key), keychain_secret);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(b"vaultic-session-v2", out.as_mut())
+        .expect("HKDF expand of 32 bytes never fails");
+    out
+}
+
+/// Emit exactly one honest stderr warning per process when the session key
+/// falls back to the machine-only derivation (no OS keychain available).
+fn warn_keychain_fallback_once() {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "vaultic: OS keychain unavailable; session key falls back to a \
+             machine-derived key recoverable from a disk image. \
+             `vaultic lock` and the 15-minute auto-expiry remain the real controls."
+        );
+    });
 }
 
 /// Derive a machine-specific key for session encryption.
@@ -328,13 +444,29 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn test_manager() -> (SessionManager, tempfile::TempDir) {
+    /// A [`SessionSecretProvider`] whose result is fixed, so tests exercise the
+    /// keychain-present and keychain-absent branches deterministically without
+    /// touching the real OS store.
+    struct FakeProvider(Option<[u8; 32]>);
+
+    impl SessionSecretProvider for FakeProvider {
+        fn get_or_create(&self) -> Option<[u8; 32]> {
+            self.0
+        }
+    }
+
+    fn test_manager_with(secret: Option<[u8; 32]>) -> (SessionManager, tempfile::TempDir) {
         let dir = tempdir().unwrap();
         let mgr = SessionManager {
             session_path: dir.path().join(".session"),
             machine_key: [0x42; 32],
+            keychain_secret: secret,
         };
         (mgr, dir)
+    }
+
+    fn test_manager() -> (SessionManager, tempfile::TempDir) {
+        test_manager_with(None)
     }
 
     #[test]
@@ -362,17 +494,190 @@ mod tests {
 
     #[test]
     fn test_session_data_drop_zeroizes() {
-        // Constructing and dropping SessionData must run our manual Drop
-        // (which zeroizes the master key) without panicking. Post-drop memory
-        // can't be observed safely, so the contract is simply that drop
-        // completes and the struct stays constructible.
+        use std::alloc::{alloc, dealloc, Layout};
+        use std::ptr;
+
+        // Observe that `SessionData::drop` actually wipes `master_key`.
+        //
+        // SOUNDNESS: we back the struct with raw bytes from `std::alloc::alloc`
+        // (NOT a `Box`), so the destructor runs *only* via our explicit
+        // `drop_in_place` below and `dealloc` just frees bytes — there is no
+        // second, implicit drop (no double-free). `drop_in_place` runs the
+        // destructor but does NOT free the allocation, so the 32 key bytes stay
+        // in valid, still-owned, still-allocated memory afterward. Reading them
+        // back through the recorded field address as `*const u8` is defined
+        // behaviour: `u8` has no invalid bit patterns, and we never read freed
+        // memory nor a typed value after its drop. Deleting
+        // `self.master_key.zeroize();` from the `Drop` impl makes this FAIL.
+        let layout = Layout::new::<SessionData>();
+        assert!(layout.size() > 0, "SessionData must be non-zero-sized");
+
+        // SAFETY: see the soundness note above. The unsafe region is confined
+        // to this block and every pointer op is justified there.
+        unsafe {
+            let p = alloc(layout) as *mut SessionData;
+            assert!(!p.is_null(), "allocation failed");
+
+            // Initialise the backing store with a sentinel master key.
+            ptr::write(
+                p,
+                SessionData {
+                    vault_path: PathBuf::from("/tmp/vaultic-drop-test"),
+                    master_key: [0xCD; 32],
+                    expires_at: Utc::now(),
+                    created_at: Utc::now(),
+                },
+            );
+
+            // Record the master_key field address before dropping.
+            let key_ptr = core::ptr::addr_of!((*p).master_key) as *const u8;
+
+            // Precondition: the sentinel is actually present pre-drop.
+            assert!(
+                (0..32).any(|i| *key_ptr.add(i) == 0xCD),
+                "sentinel master key was not written"
+            );
+
+            // Run the destructor: zeroizes master_key, then drops the other
+            // fields. Allocation is NOT freed.
+            ptr::drop_in_place(p);
+
+            // The buffer is still allocated: read the (now-dropped-struct) key
+            // bytes as raw u8 and assert the wipe happened.
+            for i in 0..32 {
+                assert_eq!(
+                    *key_ptr.add(i),
+                    0,
+                    "master_key byte {i} was not zeroized on drop"
+                );
+            }
+
+            // Free the raw bytes WITHOUT re-running Drop.
+            dealloc(p as *mut u8, layout);
+        }
+    }
+
+    #[test]
+    fn test_provider_injection_present_and_absent() {
+        // Both branches of the injected provider are exercised deterministically.
+        assert_eq!(
+            FakeProvider(Some([7u8; 32])).get_or_create(),
+            Some([7u8; 32])
+        );
+        assert_eq!(FakeProvider(None).get_or_create(), None);
+    }
+
+    #[test]
+    fn test_fallback_v1_roundtrip_without_keychain() {
+        // No keychain secret => v1 header, machine-key derivation, full lifecycle.
+        let (mgr, _dir) = test_manager_with(None);
+        let vault_path = PathBuf::from("/test/vault");
+        let master_key = MasterKey::from_bytes([0xAB; 32]);
+
+        mgr.create(&vault_path, &master_key, 15).unwrap();
+
+        let raw = fs::read(&mgr.session_path).unwrap();
+        assert_eq!(
+            raw[0], SESSION_VERSION_MACHINE_ONLY,
+            "no-keychain session must carry the v1 header"
+        );
+
+        let (loaded_path, loaded_key) = mgr.load().unwrap();
+        assert_eq!(loaded_path, vault_path);
+        assert_eq!(loaded_key.as_bytes(), master_key.as_bytes());
+        assert!(mgr.info().unwrap().minutes_remaining() > 0);
+
+        mgr.destroy().unwrap();
+        assert!(!mgr.is_active());
+    }
+
+    #[test]
+    fn test_keychain_v2_roundtrip() {
+        // With a keychain secret => v2 header and full lifecycle still works.
+        let (mgr, _dir) = test_manager_with(Some([0x11; 32]));
+        let vault_path = PathBuf::from("/test/vault");
+        let master_key = MasterKey::from_bytes([0xAB; 32]);
+
+        mgr.create(&vault_path, &master_key, 15).unwrap();
+
+        let raw = fs::read(&mgr.session_path).unwrap();
+        assert_eq!(
+            raw[0], SESSION_VERSION_KEYCHAIN_MIXED,
+            "keychain session must carry the v2 header"
+        );
+
+        let (loaded_path, loaded_key) = mgr.load().unwrap();
+        assert_eq!(loaded_path, vault_path);
+        assert_eq!(loaded_key.as_bytes(), master_key.as_bytes());
+        assert!(mgr.info().unwrap().minutes_remaining() > 0);
+
+        mgr.destroy().unwrap();
+        assert!(!mgr.is_active());
+    }
+
+    #[test]
+    fn test_v2_session_not_decryptable_with_machine_key_alone() {
+        // The core at-rest property: a v2 session written with a keychain secret
+        // is NOT recoverable from the machine key alone (i.e. from a disk image
+        // + {username, hostname, machine-id}).
+        let secret = [0x11u8; 32];
+        let (mgr, _dir) = test_manager_with(Some(secret));
+        let vault_path = PathBuf::from("/test/vault");
+        let master_key = MasterKey::from_bytes([0xAB; 32]);
+
+        mgr.create(&vault_path, &master_key, 15).unwrap();
+        let raw = fs::read(&mgr.session_path).unwrap();
+        assert_eq!(raw[0], SESSION_VERSION_KEYCHAIN_MIXED);
+
+        // Directly: the machine key cannot decrypt the ciphertext, with or
+        // without the header byte stripped.
+        let machine_cipher = Cipher::new(&mgr.machine_key);
+        assert!(
+            machine_cipher.decrypt(&raw[1..]).is_err(),
+            "v2 ciphertext must not decrypt under the machine key"
+        );
+        assert!(machine_cipher.decrypt(&raw).is_err());
+
+        // A manager holding ONLY the machine key (no keychain secret), pointed
+        // at the same file, must fail to load — not silently return the key.
+        let machine_only = SessionManager {
+            session_path: mgr.session_path.clone(),
+            machine_key: mgr.machine_key,
+            keychain_secret: None,
+        };
+        assert!(
+            machine_only.load().is_err(),
+            "v2 session must not load without the keychain secret"
+        );
+        assert!(machine_only.info().is_none());
+
+        // The real manager (with the secret) still loads it.
+        assert!(mgr.load().is_ok());
+    }
+
+    #[test]
+    fn test_legacy_headerless_session_still_loads() {
+        // A session written in the pre-header layout (raw nonce+ciphertext under
+        // the machine key, no version byte) must still load during migration.
+        let (mgr, _dir) = test_manager_with(None);
+        let vault_path = PathBuf::from("/test/vault");
+        let master_key = MasterKey::from_bytes([0xAB; 32]);
+
         let session = SessionData {
-            vault_path: PathBuf::from("/tmp/vaultic-drop-test"),
-            master_key: [0xCD; 32],
-            expires_at: Utc::now(),
+            vault_path: vault_path.clone(),
+            master_key: *master_key.as_bytes(),
+            expires_at: Utc::now() + Duration::minutes(15),
             created_at: Utc::now(),
         };
-        drop(session);
+        let json = serde_json::to_vec(&session).unwrap();
+        let compressed = compress(&json).unwrap();
+        let encrypted = Cipher::new(&mgr.machine_key).encrypt(&compressed).unwrap();
+        // NOTE: no version header prepended — legacy on-disk layout.
+        fs::write(&mgr.session_path, &encrypted).unwrap();
+
+        let (loaded_path, loaded_key) = mgr.load().unwrap();
+        assert_eq!(loaded_path, vault_path);
+        assert_eq!(loaded_key.as_bytes(), master_key.as_bytes());
     }
 
     #[test]

@@ -32,7 +32,7 @@ compromised.
 |---|---|---|
 | **Master key / VaultKey** | Derived in memory from a password (Argon2id), or unwrapped from `keyring.json`. Held live by the daemon (`AgentState`) or in a CLI session file. | Never written in plaintext. Wrapped under a KEK with XChaCha20-Poly1305 (`crypto/wrap.rs`). In memory it is `Zeroize`/`ZeroizeOnDrop` (`crypto/mod.rs` `MasterKey`, `crypto/keys.rs` `VaultKey`). |
 | **Vault entries** (passwords, usernames, URLs, notes, custom fields) | sled DB under `<vault>/db/`. | Each value is `bincode::serialize(VaultEntry)` then XChaCha20-Poly1305 with a random 24-byte nonce prepended (`storage/mod.rs`). Opaque without the master key. |
-| **Session material** | `<vault>/session/` (CLI only). | Encrypted with a *machine-derived* key (SHA-256 of user + hostname + machine-id), DEFLATE-compressed, 15-min auto-expiry (`session/mod.rs`). See the caveat in §3.3 — this key is not password-derived. |
+| **Session material** | `<vault>/session/` (CLI only). | Encrypted with a key that mixes an OS-keychain secret with a machine binding — `HKDF-SHA256(ikm = keychain secret, salt = SHA-256(user + hostname + machine-id))` — so a disk image alone cannot recompute it; falls back to the machine-only key when no keychain is available. DEFLATE-compressed, 15-min auto-expiry (`session/mod.rs`, `session/keychain.rs`). See §3.1/§3.3 — this key is not password-derived. |
 | **Identity / sharing keys** (X25519 + Ed25519) | sled DB (`UserIdentity`), encrypted like entries. | Wrapped under the master key. Sharing uses ephemeral X25519 ECDH → sealed-box (`sharing/mod.rs`, `crypto/mod.rs`). |
 | **TOTP secrets** | A field on `VaultEntry`; encrypted with the entry. | Same at-rest protection as any entry field. Never displayed except through `get_totp` / `totp show`. |
 | **KDF parameters + salt** | `<vault>/kdf_params.json` (plaintext). | *Not* a secret — parameters and salt only. Documented as such in `ARCHITECTURE.md`. Its integrity matters (weakened params would weaken key derivation) but its confidentiality does not. |
@@ -97,13 +97,24 @@ what it explicitly does not.
   a low-entropy password is still guessable offline once the disk is stolen.
   Vault strength is bounded by password strength.
 - **An active/unexpired CLI session on the stolen disk.** The session file
-  in `session/` stores the master key encrypted under a *machine-derived*
-  key (§3.3), not the password. An attacker who images the whole machine
-  can recompute that key. Mitigation is the 15-minute auto-expiry and
-  `vaultic lock`, not cryptographic secrecy of the session file. Prefer
-  locking before the machine leaves your control. Binding the session to a
-  non-recomputable secret (OS keychain / daemon-held state) is tracked in
-  [#77](https://github.com/punitmishra/vaultic/issues/77).
+  in `session/` stores the master key, not the password. When an OS keychain
+  is available (macOS Keychain, Linux Secret Service, Windows Credential
+  Manager), the session key is `HKDF-SHA256(ikm = keychain secret, salt =
+  machine key, info = "vaultic-session-v2")` and the file carries a `0x02`
+  version header (`session/keychain.rs`). Here the keychain secret **is** a
+  real at-rest barrier: it never lands in the vault directory or a backup
+  image, so a cold disk image alone — even with `{username, hostname,
+  machine-id}` — cannot reconstruct the key or decrypt the session. Both the
+  OS-held secret and the machine binding are required.
+  - **Residual (fallback path).** On a host with no reachable keychain
+    (headless/sandboxed/locked), Vaultic prints one warning and falls back to
+    the machine-only key (`0x01` header, §3.3). That key is recomputable from
+    a disk image, so in the fallback case the session file is **not** a
+    cryptographic secret and the real controls remain the 15-minute
+    auto-expiry and `vaultic lock`. This closes the keychain case of
+    [#77](https://github.com/punitmishra/vaultic/issues/77); daemon-held state
+    is the remaining non-recomputable option for headless hosts.
+  - Regardless of path, prefer locking before the machine leaves your control.
 - **Tampering/rollback of ciphertext.** AEAD detects modification of a given
   record, but there is no vault-wide integrity/version MAC preventing an
   attacker from reverting `db/` to an earlier encrypted snapshot.
@@ -155,11 +166,16 @@ what it explicitly does not.
   [issue #24](https://github.com/punitmishra/vaultic/issues/24) (a dedicated
   secret-bytes allocator with `MCL_FUTURE`). Not shipped.
 - **Live memory inspection** by same-UID code or root (see §3.2 / §5).
-- **Note on the session machine-key:** the CLI session key is derived only
-  from machine-stable, locally readable inputs (username, hostname,
-  `/etc/machine-id` or the macOS `IOPlatformUUID`). It is a
-  binding-to-this-machine convenience, **not** a secret barrier against an
-  attacker who has the machine.
+- **Note on the session key:** when an OS keychain is reachable, the CLI
+  session key mixes a non-recomputable keychain secret with the machine
+  binding (v2, §3.1), so it **is** a secret barrier against a disk-image
+  attacker. Only on the fallback path — no keychain reachable — does it
+  reduce to the legacy machine-only key derived solely from machine-stable,
+  locally readable inputs (username, hostname, `/etc/machine-id` or the macOS
+  `IOPlatformUUID`); that fallback is a binding-to-this-machine convenience,
+  **not** a secret barrier against an attacker who has the machine. The
+  machine key (and any keychain secret) implements `Zeroize` and is wiped on
+  `SessionManager` drop.
 
 ### 3.4 Malicious or buggy MCP client (AI assistant over stdio)
 
