@@ -51,7 +51,7 @@ release and ships in v2.3.0 (it's already in the source tree):
 |---|---|
 | `vaultic` | The CLI + TUI. Original surface — init, unlock, add, list, search, import/export, recovery key, sharing, TOTP, and a full-screen ratatui mode (`vaultic tui`). When `vaultic-agent` is running and unlocked for the active vault, list/get/search/totp automatically route through it instead of opening the on-disk vault directly. |
 | `vaultic-agent` | A long-running Unix-socket daemon, like `ssh-agent`. Holds an unlocked vault key in memory; serves the CLI, GUI, and MCP server over a typed JSON-over-Unix-socket protocol. Peer-credential auth, 15-minute inactivity lock, graceful shutdown. |
-| `vaultic-gui` | An [eframe](https://github.com/emilk/egui)/egui desktop app. Talks to `vaultic-agent`. Unlock screen, entry list with fuzzy search, detail view, live TOTP codes, four built-in themes, vim-style keyboard nav, 30-second clipboard auto-clear. Runs Argon2id locally so the password never leaves the GUI process. |
+| `vaultic-gui` | An [eframe](https://github.com/emilk/egui)/egui desktop app. Talks to `vaultic-agent`. Unlock screen, entry list with fuzzy search, detail view, add/edit/delete forms (read-write), live TOTP codes, four built-in themes, vim-style keyboard nav, 30-second clipboard auto-clear. Runs Argon2id locally so the password never leaves the GUI process. |
 | `vaultic-mcp` | [Model Context Protocol](https://modelcontextprotocol.io/) server for AI tool integration. Lets Claude Code and other MCP-compatible assistants securely access vault credentials without pasting secrets in chat. User consent prompts, rate limiting, all credentials stay local. See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md). |
 
 Wire format and threat model for the agent ↔ client conversation are
@@ -125,8 +125,14 @@ two run unattended via `--command`.
 
 #### Daemon (`vaultic-agent`)
 - Unix-socket server with peer-credential auth (same UID only)
-- 10 protocol methods: ping, status, unlock, lock, list_summary,
-  list_filtered, get_entry, get_totp, search, shutdown
+- 13 protocol methods: ping, status, unlock, lock, list_summary,
+  list_filtered, get_entry, get_totp, search, shutdown, **add_entry,
+  edit_entry, delete_entry** (the daemon is now read-write)
+- Writes are **server-authoritative**: the daemon owns `id`, timestamps,
+  and password history, so a client cannot forge or skip history
+- `ping` advertises a `capabilities` array; clients detect write
+  support by the presence of `"write"` (additive — `PROTOCOL_VERSION`
+  stays `1`)
 - Holds unlocked vault key in memory until 15-min inactivity timeout
   or explicit lock / shutdown
 - Caches the master key only — opens sled per request so the CLI,
@@ -154,6 +160,8 @@ When `vaultic-agent` is running and unlocked for the active vault:
 - Entry list with type-ahead fuzzy search
 - Detail pane with name, username, password (masked + reveal),
   URL, tags, folder, notes
+- **Add / edit / delete entries** via egui forms (read-write, routed
+  through the daemon's write methods)
 - Live TOTP code with 1-second refresh + countdown progress bar
 - Copy-to-clipboard with **30-second auto-clear** (sentinel-matched
   so your later clipboard contents aren't trampled)
@@ -173,9 +181,24 @@ When `vaultic-agent` is running and unlocked for the active vault:
 - Rate-limited to 10 credential requests/minute; all secrets stay local
 - See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) for setup
 
+#### FIDO2 / YubiKey unlock (`--features fido2`)
+- Real CTAP2 `hmac-secret` unlock method: `vaultic unlock-method add
+  yubikey` (alias `fido2`) registers a credential; `vaultic unlock
+  --fido2` unlocks with it. The hardware output derives a
+  domain-separated KEK that wraps the VaultKey.
+- A **mandatory sole-method guard** refuses to add a hardware key as
+  the only unlock method unless you pass `--force` — losing the key
+  would otherwise permanently brick the vault. Keep a password or
+  recovery key.
+- **Honest hardware caveat:** CI verifies only the *software*
+  authenticator (the full register → unlock round trip). A **physical
+  YubiKey is required** for real use and is exercised **only** by an
+  `#[ignore]`d suite (`cargo test --features fido2 --test
+  fido2_hardware -- --ignored`). Hardware is **not** CI-verified.
+- `unlock-method remove` is not yet implemented, so a FIDO2 key cannot
+  currently be removed or made the sole method via the CLI.
+
 #### Pending / experimental
-- **FIDO2 / YubiKey** — code structure in place (`--features fido2`),
-  needs real hardware to test the unlock flow
 - **GPG support** — code structure in place (`--features gpg`), on
   `sequoia-openpgp 2.x` (the 1.x advisory
   [RUSTSEC-2025-0136](https://rustsec.org/advisories/RUSTSEC-2025-0136)
@@ -210,8 +233,12 @@ brew install vaultic
 git clone https://github.com/punitmishra/vaultic.git
 cd vaultic
 
-# Build release binary
+# Build release binary (default features)
 cargo build --release
+
+# FIDO2 / YubiKey hardware unlock is OPT-IN — it is not in the default
+# build. Add --features fido2 (needs libudev-dev on Linux):
+cargo build --release --features fido2
 
 # Install to PATH (optional)
 cp target/release/vaultic /usr/local/bin/
@@ -379,7 +406,20 @@ vaultic recovery unlock
 
 # List configured unlock methods
 vaultic unlock-method list
+
+# Add a FIDO2 / YubiKey hardware key (requires a --features fido2 build).
+# "fido2" is an alias for "yubikey". Refuses to be the SOLE method unless
+# you pass --force (losing the key would otherwise brick the vault).
+vaultic unlock-method add yubikey --label "YubiKey 5"
+
+# Unlock with the registered hardware key instead of a password
+vaultic unlock --fido2
 ```
+
+> **FIDO2 note.** The software authenticator is CI-verified; a physical
+> YubiKey is required for real use and is tested only via the ignored
+> hardware suite. Always keep a password or recovery key so you are not
+> locked out.
 
 ### Password Entries
 
@@ -432,12 +472,20 @@ vaultic identity add "Alice" "<exported_identity_string>"
 # List trusted identities
 vaultic identity list
 
-# Share an entry securely
-vaultic share "GitHub" --to "Alice"
+# Share an entry securely (prints a link, or writes an artifact with --out)
+vaultic share create "GitHub" --to "Alice"
 
-# Share with expiration (24 hours)
-vaultic share "AWS" --to "Bob" --expires 24 --one-time
+# Share with expiration (24 hours) and write a self-contained artifact
+vaultic share create "AWS" --to "Bob" --expires 24 --one-time --out aws.share
+
+# Receive a share from a link or a file (alias: `vaultic share open`).
+# Verifies sender signature + recipient authorization + expiry before import.
+vaultic share receive "<share-link>"
+vaultic share receive aws.share --from-file
 ```
+
+> `--one-time` / `--expires` are honored only for agent-mediated
+> retrieval; exported artifacts and links can be received more than once.
 
 ### Shell Integration
 
@@ -455,6 +503,37 @@ vg GitHub          # Get entry
 vcp GitHub         # Copy password
 vrun GitHub aws    # Run with secrets
 ```
+
+### Configuration
+
+Vaultic reads a TOML config (`~/.config/vaultic/config.toml` on Linux,
+`~/Library/Application Support/vaultic/config.toml` on macOS). Values are
+honored everywhere with **CLI > environment > file > built-in default**
+precedence.
+
+```bash
+# Show the effective value of a key and which layer it came from
+vaultic config get ollama.url
+
+# Set a key (persisted to the config file)
+vaultic config set ollama.model "llama3.2:3b"
+vaultic config set kdf.profile high_security
+
+# Disable clipboard auto-clear (0 = never)
+vaultic config set clipboard.clear_secs 0
+
+# List every key with its effective value and source
+vaultic config list
+
+# Reset a key to its built-in default
+vaultic config unset theme
+
+# Print the config file path
+vaultic config path
+```
+
+Keys: `ollama.url`, `ollama.model`, `clipboard.clear_secs`, `kdf.profile`
+(`standard` / `high_security`), `theme`, `vault.path`.
 
 ### AI Features
 
@@ -660,7 +739,9 @@ read or write `session/`.
 
 ### Encryption Stack
 
-1. **Key Derivation**: Password → Argon2id (64MB memory, 3 iterations) → 32-byte master key
+1. **Key Derivation**: Password → Argon2id → 32-byte master key. Standard
+   profile is 64 MB / 3 iterations / 4 lanes; `--high-security` (or
+   `kdf.profile = high_security`) is **256 MB / 4 iterations / 8 lanes**.
 2. **Key Expansion**: Master key → HKDF → encryption key + auth key
 3. **Data Encryption**: XChaCha20-Poly1305 with random nonces
 4. **Session Storage**: DEFLATE compression → XChaCha20-Poly1305 → file
@@ -668,10 +749,21 @@ read or write `session/`.
 
 ### Multi-Method Unlock (v2)
 
-- **VaultKey**: Random 256-bit key that encrypts all vault data
-- **KEK (Key Encryption Key)**: Derived from unlock method (password, recovery key, hardware key)
-- **Wrapped Keys**: VaultKey encrypted with each KEK, stored in keyring.json
+- **VaultKey**: the 256-bit key that encrypts all vault data. For a normal
+  vault it is the **Argon2id-derived master key** (not a random value) — the
+  same key `vaultic init` derives from your password — which is then wrapped
+  under a password KEK. (A random `VaultKey` exists in the codebase and is used
+  by the FIDO2 round-trip tests, but the default/migrated vault's VaultKey is
+  password-derived.)
+- **KEK (Key Encryption Key)**: Derived from an unlock method — password
+  (Argon2id), recovery key (BIP39), or hardware key (a domain-separated KEK
+  from the FIDO2 CTAP2 `hmac-secret` output).
+- **Wrapped Keys**: the VaultKey encrypted under each KEK, stored in keyring.json
 - **Recovery Keys**: BIP39 24-word mnemonic for emergency recovery
+
+> **No external security audit has been performed.** Vaultic uses vetted
+> crypto crates and ships AEAD / at-rest / KDF tests, but "audited" is not a
+> claim it makes.
 
 ---
 
