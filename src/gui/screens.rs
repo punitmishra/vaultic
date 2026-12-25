@@ -466,7 +466,12 @@ fn draw_detail_pane(ui: &mut egui::Ui, _ctx: &egui::Context, app: &mut VaulticGu
     ui.add_space(SPACE_SM);
     ui.horizontal(|ui| {
         if ui.small_button("Edit").clicked() {
-            app.unlocked.editor = EditorMode::Editing(detail.id, EntryDraft::from_entry(&detail));
+            // Capture the full entry now so that every field the form does
+            // not expose (custom_fields, entry_type, rotation_days, …) is
+            // preserved at Save, even if the user selects a different entry
+            // in the background list while this editor is open.
+            app.unlocked.editor =
+                EditorMode::Editing(detail.clone(), EntryDraft::from_entry(&detail));
             app.unlocked.editor_error = None;
             app.unlocked.editor_busy = false;
         }
@@ -642,11 +647,11 @@ enum EditorAction {
     Save,
 }
 
-/// Modal add/edit form. Draws nothing when the editor is `Closed`. On Save it
-/// builds a `VaultEntry` (seeded from the loaded detail for the Editing path,
-/// so created_at / password_history / custom_fields survive) and sends the
-/// worker command; the editor closes when `Event::EntrySaved` arrives (or
-/// shows an inline error on `Event::EntryMutationFailed`).
+/// Add/edit form. Draws nothing when the editor is `Closed`. On Save it builds
+/// a `VaultEntry` (for the Editing path by applying the form fields onto the
+/// entry captured when the editor opened, so every unshown field survives)
+/// and sends the worker command; the editor closes when `Event::EntrySaved`
+/// arrives (or shows an inline error on `Event::EntryMutationFailed`).
 fn draw_entry_editor(ctx: &egui::Context, app: &mut VaulticGui, theme: &Theme) {
     let is_editing = matches!(app.unlocked.editor, EditorMode::Editing(_, _));
     let is_open = !matches!(app.unlocked.editor, EditorMode::Closed);
@@ -720,7 +725,7 @@ fn draw_entry_editor(ctx: &egui::Context, app: &mut VaulticGui, theme: &Theme) {
     match action {
         EditorAction::None => {}
         EditorAction::Cancel => {
-            app.unlocked.editor = EditorMode::Closed;
+            app.unlocked.editor.close_and_wipe();
             app.unlocked.editor_error = None;
             app.unlocked.editor_busy = false;
         }
@@ -731,21 +736,14 @@ fn draw_entry_editor(ctx: &egui::Context, app: &mut VaulticGui, theme: &Theme) {
                 EditorMode::Creating(d) => Some(Command::AddEntry {
                     entry: Box::new(d.to_new_entry()),
                 }),
-                EditorMode::Editing(id, d) => {
-                    let entry = match app.unlocked.detail.as_deref() {
-                        // Seed from the loaded entry so non-form fields are
-                        // preserved.
-                        Some(base) if base.id == *id => d.to_edited_entry(base),
-                        _ => {
-                            // No matching detail loaded; keep the id so the
-                            // agent still treats it as an edit.
-                            let mut e = d.to_new_entry();
-                            e.id = *id;
-                            e
-                        }
-                    };
+                EditorMode::Editing(base, d) => {
+                    // Apply the form fields onto the entry captured when the
+                    // editor opened. This preserves every field the form does
+                    // not expose regardless of the current selection — no
+                    // re-read of `app.unlocked.detail`, no `to_new_entry`
+                    // fallback that would clobber hidden fields.
                     Some(Command::EditEntry {
-                        entry: Box::new(entry),
+                        entry: Box::new(d.to_edited_entry(base)),
                     })
                 }
                 EditorMode::Closed => None,

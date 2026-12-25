@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::agent::protocol::{EntrySummary, PongView, StatusView, TotpView};
 use crate::gui::theme::Theme;
@@ -109,15 +110,32 @@ struct UnlockedState {
 }
 
 /// State of the entry editor modal. `Closed` draws nothing; `Creating` holds
-/// a fresh draft; `Editing` holds the target id plus a draft seeded from the
-/// loaded `VaultEntry` so fields absent from the form (created_at,
-/// password_history, custom_fields) survive the round-trip.
+/// a fresh draft; `Editing` carries the full `VaultEntry` captured when the
+/// editor opened plus a draft of the form fields. Capturing the base entry
+/// (rather than re-reading the selected detail at Save time) guarantees that
+/// fields absent from the form (custom_fields, entry_type, rotation_days,
+/// shared_with, ssh_key_data, env_mappings, created_at, password_history)
+/// survive the round-trip even if the user selects a different entry in the
+/// background list while the editor is open.
 #[derive(Debug, Default, Clone)]
 pub(crate) enum EditorMode {
     #[default]
     Closed,
     Creating(EntryDraft),
-    Editing(Uuid, EntryDraft),
+    Editing(Box<VaultEntry>, EntryDraft),
+}
+
+impl EditorMode {
+    /// Wipe any secret material the draft holds, then transition to `Closed`.
+    /// Dropping the draft already zeroizes its [`Zeroizing`] fields, but we
+    /// zero them explicitly first so the intent is clear at every close site.
+    pub(crate) fn close_and_wipe(&mut self) {
+        match self {
+            EditorMode::Creating(d) | EditorMode::Editing(_, d) => d.zeroize_secrets(),
+            EditorMode::Closed => {}
+        }
+        *self = EditorMode::Closed;
+    }
 }
 
 /// Editable, stringly-typed mirror of the subset of [`VaultEntry`] fields the
@@ -127,13 +145,15 @@ pub(crate) enum EditorMode {
 pub(crate) struct EntryDraft {
     pub name: String,
     pub username: String,
-    pub password: String,
+    /// Secret: held in a `Zeroizing<String>` so it is wiped on drop.
+    pub password: Zeroizing<String>,
     pub url: String,
     pub tags: String,
     pub folder: String,
     pub favorite: bool,
     pub notes: String,
-    pub totp_secret: String,
+    /// Secret: held in a `Zeroizing<String>` so it is wiped on drop.
+    pub totp_secret: Zeroizing<String>,
 }
 
 /// Trim and map an empty string to `None`.
@@ -152,11 +172,13 @@ impl EntryDraft {
         Self {
             name: entry.name.clone(),
             username: entry.username.clone().unwrap_or_default(),
-            password: entry
-                .password
-                .as_ref()
-                .map(|p| p.expose().to_string())
-                .unwrap_or_default(),
+            password: Zeroizing::new(
+                entry
+                    .password
+                    .as_ref()
+                    .map(|p| p.expose().to_string())
+                    .unwrap_or_default(),
+            ),
             url: entry.url.clone().unwrap_or_default(),
             tags: entry.tags.join(", "),
             folder: entry.folder.clone().unwrap_or_default(),
@@ -166,12 +188,21 @@ impl EntryDraft {
                 .as_ref()
                 .map(|n| n.expose().to_string())
                 .unwrap_or_default(),
-            totp_secret: entry
-                .totp_secret
-                .as_ref()
-                .map(|t| t.expose().to_string())
-                .unwrap_or_default(),
+            totp_secret: Zeroizing::new(
+                entry
+                    .totp_secret
+                    .as_ref()
+                    .map(|t| t.expose().to_string())
+                    .unwrap_or_default(),
+            ),
         }
+    }
+
+    /// Zero the draft's secret fields in place. Used when closing the editor.
+    pub(crate) fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+        self.totp_secret.zeroize();
     }
 
     /// True when the required `name` field is present.
@@ -347,10 +378,10 @@ impl VaulticGui {
                     }
                 }
                 Event::EntrySaved { id } => {
-                    // Close the editor and select the stored entry so the
-                    // detail pane loads it (the list refresh arrives via a
-                    // following Event::Entries).
-                    self.unlocked.editor = EditorMode::Closed;
+                    // Close the editor (wiping the draft's secrets) and select
+                    // the stored entry so the detail pane loads it (the list
+                    // refresh arrives via a following Event::Entries).
+                    self.unlocked.editor.close_and_wipe();
                     self.unlocked.editor_error = None;
                     self.unlocked.editor_busy = false;
                     if self.unlocked.selected_id != Some(id) {
@@ -527,13 +558,13 @@ mod tests {
         let draft = EntryDraft {
             name: "  GitHub  ".to_string(),
             username: "octocat".to_string(),
-            password: "hunter2".to_string(),
+            password: Zeroizing::new("hunter2".to_string()),
             url: "".to_string(),
             tags: "dev, , vcs ".to_string(),
             folder: "  ".to_string(),
             favorite: true,
             notes: "a note".to_string(),
-            totp_secret: "".to_string(),
+            totp_secret: Zeroizing::new(String::new()),
         };
         let entry = draft.to_new_entry();
         assert_eq!(entry.name, "GitHub");
@@ -561,9 +592,9 @@ mod tests {
         // Edit via the draft: rename + change password.
         let mut draft = EntryDraft::from_entry(&base);
         assert_eq!(draft.name, "Old");
-        assert_eq!(draft.password, "second");
+        assert_eq!(draft.password.as_str(), "second");
         draft.name = "New".to_string();
-        draft.password = "third".to_string();
+        draft.password = Zeroizing::new("third".to_string());
 
         let edited = draft.to_edited_entry(&base);
         // Editable fields updated.

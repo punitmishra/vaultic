@@ -348,10 +348,12 @@ async fn refresh_entries(client: &mut AgentClient, event_tx: &mpsc::Sender<Event
     }
 }
 
-/// Report an add/edit/delete failure. Agent-level errors (bad semantics on a
-/// still-healthy connection) become an inline `Event::EntryMutationFailed`
-/// so the editor can show the message without dropping the connection;
-/// transport failures invalidate the client and surface as `Event::Offline`.
+/// Report an add/edit/delete failure. Both cases emit
+/// `Event::EntryMutationFailed` so the message is shown inline (in the editor,
+/// or as a toast for a delete) rather than tearing the view down to a global
+/// Offline banner. Agent-level errors (bad semantics on a still-healthy
+/// connection) keep the client; transport failures additionally null the
+/// client so the next command reconnects.
 fn report_mutation_failure(
     client: &mut Option<AgentClient>,
     event_tx: &mpsc::Sender<Event>,
