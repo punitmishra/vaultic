@@ -23,6 +23,14 @@
 //! running — probing a nonexistent socket simply falls through to the local
 //! session path.
 //!
+//! One more piece of state is NOT keyed by `$HOME`: the CH-1 keychain session
+//! secret (`src/session/keychain.rs`) uses a fixed OS-keychain entry, so
+//! parallel tests would race to write it and would share state with the
+//! developer's real vaultic. Every `Command` therefore sets
+//! `VAULTIC_SESSION_NO_KEYCHAIN=1`, which opts the session out of the keychain
+//! and onto the `$HOME`-isolated machine-only derivation — keeping the harness
+//! fully deterministic and keychain-free.
+//!
 //! The master password is supplied non-interactively via `VAULTIC_PASSWORD`
 //! (wired on `init`/`unlock` in `src/cli/mod.rs`), so no PTY is required.
 
@@ -71,6 +79,15 @@ impl TestVault {
             .env("XDG_CACHE_HOME", self.home.join("cache"))
             .env("XDG_RUNTIME_DIR", self.home.join("run"))
             .env("VAULTIC_PASSWORD", PASSWORD)
+            // Opt out of the OS keychain: the CH-1 keychain session secret lives
+            // at a FIXED entry (service "vaultic", account "session-secret-v1")
+            // that is NOT isolated by $HOME, so parallel tests on a fresh
+            // keychain would race to write it and would share state with the
+            // developer's real vaultic. This env var makes the session use the
+            // machine-only (v1) derivation and touch no shared keychain state,
+            // keeping the harness hermetic and deterministic (see
+            // `src/session/mod.rs::SESSION_NO_KEYCHAIN_ENV`).
+            .env("VAULTIC_SESSION_NO_KEYCHAIN", "1")
             // Keep output deterministic regardless of the developer's shell.
             .env_remove("VAULTIC_DEBUG")
             .env_remove("NO_COLOR")
@@ -323,6 +340,78 @@ fn edit_resolves_existing_entry() {
         .stderr(contains("No entry found matching"));
 }
 
+/// `edit` PERSISTENCE through the binary — currently NOT runnable black-box.
+///
+/// INTENT: feed stdin lines for every non-password prompt, answer "n" to
+/// "Change password?" (skipping the password TTY path), and prove the edits
+/// round-trip through a follow-up `get`, closing the Wave-2 edit-handler
+/// persistence coverage gap for everything except the password field.
+///
+/// BLOCKER (why `#[ignore]`): the `edit` handler's prompts are `dialoguer`
+/// `Input`/`Confirm`, and dialoguer 0.11 (`input.rs::interact_text_on`,
+/// `confirm.rs::interact_on`) unconditionally returns `NotConnected "not a
+/// terminal"` when `Term::stderr()` is not a TTY — it does NOT fall back to
+/// reading piped stdin. Under `assert_cmd` stdio is piped, so the handler fails
+/// at the first `Input` ("Name") before any persistence happens. Driving it
+/// needs a PTY-backed harness (a new dev-dependency, e.g. `rexpect`/
+/// `portable-pty`), which is out of scope for this PR's allowed files. The test
+/// body below is kept, with the verified prompt order, as the ready-to-enable
+/// golden master: drop `#[ignore]` once a PTY helper allocates a terminal for
+/// the child's stderr+stdin.
+///
+/// Prompt order in the `edit` handler (`src/cli/mod.rs`), one stdin line each:
+///   1. Name (Input)                    2. Username (Input)
+///   3. "Change password?" (Confirm)    4. URL (Input)
+///   5. Tags (Input)                    6. Folder (Input)
+///   7. "Favorite?" (Confirm)
+#[test]
+#[ignore = "dialoguer 0.11 rejects non-TTY stderr; needs a PTY harness (see doc comment)"]
+fn edit_persists_non_password_fields() {
+    let v = TestVault::new();
+    v.init_and_unlock();
+    v.cmd(&[
+        "add",
+        "EditTarget",
+        "--username",
+        "before-user",
+        "--url",
+        "https://before.example",
+        "--password",
+        "pw",
+    ])
+    .assert()
+    .success();
+
+    // Keep the name, change username + URL, skip the password, keep tags/folder,
+    // decline favorite.
+    let stdin = concat!(
+        "EditTarget\n",            // Name: keep
+        "after-user\n",            // Username: change
+        "n\n",                     // Change password? -> no (skip TTY path)
+        "https://after.example\n", // URL: change
+        "\n",                      // Tags: keep (empty -> default)
+        "\n",                      // Folder: keep (empty -> default)
+        "n\n",                     // Favorite? -> no
+    );
+    v.cmd(&["edit", "EditTarget"])
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .stdout(contains("Updated 'EditTarget'"));
+
+    // The edits PERSISTED: a fresh `get` reads the new values, not the old ones.
+    v.cmd(&["get", "EditTarget", "--field", "username"])
+        .assert()
+        .success()
+        .stdout(contains("after-user"))
+        .stdout(contains("before-user").not());
+    v.cmd(&["get", "EditTarget", "--field", "url"])
+        .assert()
+        .success()
+        .stdout(contains("https://after.example"))
+        .stdout(contains("https://before.example").not());
+}
+
 /// Wrong master password: non-zero exit, and no stored plaintext secret leaks
 /// to stdout.
 #[test]
@@ -339,7 +428,9 @@ fn wrong_password_fails_without_leaking_secret() {
         .arg("unlock")
         .assert()
         .failure()
-        .stdout(contains("do-not-leak-xyz").not());
+        .stdout(contains("do-not-leak-xyz").not())
+        // Errors go to stderr, so the no-leak guarantee must cover it too.
+        .stderr(contains("do-not-leak-xyz").not());
 }
 
 /// Operations on a locked vault exit non-zero with a clear message.
@@ -347,17 +438,24 @@ fn wrong_password_fails_without_leaking_secret() {
 fn locked_vault_reads_fail() {
     let v = TestVault::new();
     v.init_and_unlock();
+    // Store a secret, then lock, so we can also prove the locked-path errors
+    // never echo stored plaintext.
+    v.cmd(&["add", "Secret", "--password", "do-not-leak-locked"])
+        .assert()
+        .success();
     v.cmd(&["lock"]).assert().success();
 
     v.cmd(&["list"])
         .assert()
         .failure()
-        .stderr(contains("Vault is locked"));
+        .stderr(contains("Vault is locked"))
+        .stderr(contains("do-not-leak-locked").not());
 
-    v.cmd(&["get", "anything"])
+    v.cmd(&["get", "Secret"])
         .assert()
         .failure()
-        .stderr(contains("Vault is locked"));
+        .stderr(contains("Vault is locked"))
+        .stderr(contains("do-not-leak-locked").not());
 }
 
 /// `unlock` before `init` fails rather than silently creating state.

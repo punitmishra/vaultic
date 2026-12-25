@@ -21,6 +21,17 @@ use crate::crypto::{Cipher, MasterKey};
 pub mod keychain;
 use keychain::{KeyringSecretProvider, SessionSecretProvider};
 
+/// Environment variable that opts a session out of the OS keychain.
+///
+/// When set to any non-empty value, [`SessionManager`] skips the keychain
+/// provider entirely (it never calls `get_or_create`) and uses the machine-only
+/// (v1) derivation for new sessions. This is a documented production escape
+/// hatch for users who don't want Vaultic touching their OS keychain, and it is
+/// also what makes the CLI e2e harness hermetic (no shared, non-$HOME-isolated
+/// keychain entry). It does not change the on-disk session format — it just
+/// selects the already-existing v1 (machine-only) derivation path.
+const SESSION_NO_KEYCHAIN_ENV: &str = "VAULTIC_SESSION_NO_KEYCHAIN";
+
 /// Session file format version: machine-derived key only (legacy derivation).
 const SESSION_VERSION_MACHINE_ONLY: u8 = 0x01;
 /// Session file format version: keychain-secret mixed with the machine key.
@@ -104,7 +115,15 @@ impl SessionManager {
 
         let session_path = vaultic_dir.join(".session");
         let machine_key = derive_machine_key();
-        let keychain_secret = provider.get_or_create();
+
+        // Production escape hatch: with `VAULTIC_SESSION_NO_KEYCHAIN` set to any
+        // non-empty value, bypass the keychain provider entirely (never call
+        // `get_or_create`) and fall back to the v1 machine-only derivation.
+        let keychain_secret = if keychain_opt_out() {
+            None
+        } else {
+            provider.get_or_create()
+        };
 
         if keychain_secret.is_none() {
             warn_keychain_fallback_once();
@@ -324,6 +343,14 @@ fn derive_session_key_v2(
     hk.expand(b"vaultic-session-v2", out.as_mut())
         .expect("HKDF expand of 32 bytes never fails");
     out
+}
+
+/// Whether the caller opted out of the OS keychain via
+/// [`SESSION_NO_KEYCHAIN_ENV`] (set to any non-empty value).
+fn keychain_opt_out() -> bool {
+    std::env::var_os(SESSION_NO_KEYCHAIN_ENV)
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
 }
 
 /// Emit exactly one honest stderr warning per process when the session key
