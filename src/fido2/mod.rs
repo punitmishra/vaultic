@@ -13,7 +13,11 @@
 //! satisfies the same trait.
 
 pub mod authenticator;
+#[cfg(feature = "fido2")]
+pub mod ctap;
+pub mod unlock;
 
+use authenticator::Authenticator;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -79,4 +83,22 @@ pub struct DeviceInfo {
     pub manufacturer: String,
     pub product: String,
     pub serial: Option<String>,
+}
+
+/// Return the default [`Authenticator`] for this build.
+///
+/// Under the `fido2` feature (and outside tests) this is the real CTAP2
+/// [`ctap::CtapAuthenticator`] talking to a physical security key. On the
+/// default build, in tests, or any build without the feature, it is the
+/// always-compiled [`authenticator::SoftwareAuthenticator`], so the
+/// register/unlock flow is fully exercisable without hardware.
+pub fn default_authenticator() -> Box<dyn Authenticator> {
+    #[cfg(all(feature = "fido2", not(test)))]
+    {
+        Box::new(ctap::CtapAuthenticator::new())
+    }
+    #[cfg(not(all(feature = "fido2", not(test))))]
+    {
+        Box::new(authenticator::SoftwareAuthenticator::new())
+    }
 }

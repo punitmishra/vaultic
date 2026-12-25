@@ -152,6 +152,15 @@ pub enum MethodData {
         credential_id: Vec<u8>,
         public_key: Vec<u8>,
         rp_id: String,
+        /// Random 32-byte salt fed to the CTAP2 `hmac-secret` extension.
+        ///
+        /// Persisted so the same KEK can be re-derived on every unlock. This
+        /// field is additive: the `Passkey` variant was only ever a stub and
+        /// was never written to a real `keyring.json`, so older keyrings
+        /// (which only ever contain `Password`/`Recovery` entries) continue to
+        /// deserialize unchanged.
+        #[serde(default)]
+        hmac_salt: Vec<u8>,
     },
     /// GPG method: key identification
     Gpg { key_id: String, fingerprint: String },
@@ -319,6 +328,17 @@ impl VaultKeyring {
     pub fn is_valid(&self) -> bool {
         !self.keys.is_empty()
     }
+
+    /// Groundwork for the sole-method lockout guard.
+    ///
+    /// Returns `true` if `id` names the *only* remaining unlock method, i.e.
+    /// removing it would leave the vault with no way to unlock (a permanent
+    /// lockout). A later wave wires the CLI to refuse such a removal; the API
+    /// surface lives here so that guard can be expressed without reaching into
+    /// the `keys` vector directly.
+    pub fn is_sole_unlock_method(&self, id: &Uuid) -> bool {
+        self.keys.len() == 1 && self.keys.first().is_some_and(|k| &k.id == id)
+    }
 }
 
 #[cfg(test)]
@@ -439,5 +459,159 @@ mod tests {
             None,
         );
         assert_eq!(without_label.display_name(), "Password");
+    }
+
+    #[test]
+    fn test_is_sole_unlock_method() {
+        let mut keyring = VaultKeyring::new(Uuid::new_v4());
+        let pw = EncryptedVaultKey::new(
+            UnlockMethod::Password,
+            vec![0; 48],
+            [0; 24],
+            MethodData::Password {
+                params: KdfParams::default(),
+            },
+            None,
+        );
+        let pw_id = pw.id;
+        keyring.add_key(pw);
+
+        // With a single method, that method is the sole unlock method.
+        assert!(keyring.is_sole_unlock_method(&pw_id));
+        // An unknown id is never the sole method.
+        assert!(!keyring.is_sole_unlock_method(&Uuid::new_v4()));
+
+        // Adding a second method means neither is "sole" any more.
+        let recovery = EncryptedVaultKey::new(
+            UnlockMethod::RecoveryKey,
+            vec![0; 48],
+            [0; 24],
+            MethodData::Recovery {
+                salt: vec![0; 32],
+                fingerprint: "abandon ability...".to_string(),
+            },
+            None,
+        );
+        let recovery_id = recovery.id;
+        keyring.add_key(recovery);
+        assert!(!keyring.is_sole_unlock_method(&pw_id));
+        assert!(!keyring.is_sole_unlock_method(&recovery_id));
+    }
+
+    #[test]
+    fn test_passkey_method_data_roundtrips_with_hmac_salt() {
+        let method_data = MethodData::Passkey {
+            credential_id: vec![1, 2, 3, 4],
+            public_key: vec![9, 9, 9],
+            rp_id: "vaultic.local".to_string(),
+            hmac_salt: vec![0xAB; 32],
+        };
+        let encrypted = EncryptedVaultKey::new(
+            UnlockMethod::Passkey {
+                credential_id: vec![1, 2, 3, 4],
+            },
+            vec![0; 48],
+            [0; 24],
+            method_data,
+            Some("YubiKey".to_string()),
+        );
+
+        let json = serde_json::to_string(&encrypted).unwrap();
+        let decoded: EncryptedVaultKey = serde_json::from_str(&json).unwrap();
+
+        match decoded.method_data {
+            MethodData::Passkey {
+                credential_id,
+                public_key,
+                rp_id,
+                hmac_salt,
+            } => {
+                assert_eq!(credential_id, vec![1, 2, 3, 4]);
+                assert_eq!(public_key, vec![9, 9, 9]);
+                assert_eq!(rp_id, "vaultic.local");
+                assert_eq!(hmac_salt, vec![0xAB; 32]);
+            }
+            other => panic!("expected Passkey method data, got {:?}", other),
+        }
+    }
+
+    /// An OLD keyring.json — written before the `hmac_salt` field existed and
+    /// containing only Password + Recovery entries — must still deserialize
+    /// losslessly. This guards the on-disk backward compatibility contract.
+    #[test]
+    fn test_old_keyring_without_passkey_deserializes_losslessly() {
+        // Hand-written JSON matching the pre-change on-disk shape: note there is
+        // NO Passkey entry and NO `hmac_salt` field anywhere.
+        let json = r#"{
+            "vault_id": "11111111-1111-1111-1111-111111111111",
+            "version": 2,
+            "keys": [
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "method": { "type": "password" },
+                    "ciphertext": [1, 2, 3],
+                    "nonce": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+                    "method_data": {
+                        "type": "password",
+                        "params": {
+                            "algorithm": "argon2id",
+                            "salt": [9, 9, 9],
+                            "memory_cost": 65536,
+                            "time_cost": 3,
+                            "parallelism": 4
+                        }
+                    },
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "last_used": null,
+                    "label": "Main Password"
+                },
+                {
+                    "id": "33333333-3333-3333-3333-333333333333",
+                    "method": { "type": "recovery_key" },
+                    "ciphertext": [4, 5, 6],
+                    "nonce": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+                    "method_data": {
+                        "type": "recovery",
+                        "salt": [7, 7, 7],
+                        "fingerprint": "abandon ability able"
+                    },
+                    "created_at": "2024-01-02T00:00:00Z",
+                    "last_used": null,
+                    "label": null
+                }
+            ],
+            "created_at": "2024-01-01T00:00:00Z",
+            "modified_at": "2024-01-02T00:00:00Z"
+        }"#;
+
+        let keyring: VaultKeyring =
+            serde_json::from_str(json).expect("old keyring must still deserialize");
+
+        assert_eq!(keyring.version, 2);
+        assert_eq!(keyring.method_count(), 2);
+        assert!(keyring.has_password());
+        assert!(keyring.has_recovery());
+
+        // Password params survived intact.
+        let pw = keyring.find_by_method(&UnlockMethod::Password).unwrap();
+        match &pw.method_data {
+            MethodData::Password { params } => {
+                assert_eq!(params.salt, vec![9, 9, 9]);
+                assert_eq!(params.memory_cost, 65536);
+                assert_eq!(params.time_cost, 3);
+                assert_eq!(params.parallelism, 4);
+            }
+            other => panic!("expected Password method data, got {:?}", other),
+        }
+
+        // Recovery entry survived intact.
+        let rec = keyring.find_by_method(&UnlockMethod::RecoveryKey).unwrap();
+        match &rec.method_data {
+            MethodData::Recovery { salt, fingerprint } => {
+                assert_eq!(salt, &vec![7, 7, 7]);
+                assert_eq!(fingerprint, "abandon ability able");
+            }
+            other => panic!("expected Recovery method data, got {:?}", other),
+        }
     }
 }

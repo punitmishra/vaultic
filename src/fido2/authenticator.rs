@@ -73,8 +73,16 @@ pub trait Authenticator {
 
     /// Return the `hmac-secret` output for an existing credential and `salt`.
     ///
-    /// Stable for a given `(credential_id, salt)` pair across calls.
-    fn get_hmac_secret(&self, credential_id: &[u8], salt: &[u8; 32]) -> Fido2Result<[u8; 32]>;
+    /// `rp_id` is the relying-party id the credential was registered under; it
+    /// must match the value passed to [`make_credential`](Self::make_credential)
+    /// so register and unlock drive the authenticator with the same assertion
+    /// scope. Stable for a given `(credential_id, salt)` pair across calls.
+    fn get_hmac_secret(
+        &self,
+        rp_id: &str,
+        credential_id: &[u8],
+        salt: &[u8; 32],
+    ) -> Fido2Result<[u8; 32]>;
 }
 
 /// Compute the `hmac-secret` output the way CTAP2 does: `HMAC-SHA256` keyed by
@@ -169,7 +177,14 @@ impl Authenticator for SoftwareAuthenticator {
         })
     }
 
-    fn get_hmac_secret(&self, credential_id: &[u8], salt: &[u8; 32]) -> Fido2Result<[u8; 32]> {
+    fn get_hmac_secret(
+        &self,
+        _rp_id: &str,
+        credential_id: &[u8],
+        salt: &[u8; 32],
+    ) -> Fido2Result<[u8; 32]> {
+        // The software authenticator binds secrets to the credential id only;
+        // rp_id is accepted for trait parity with the hardware backend.
         let credentials = self
             .credentials
             .lock()
@@ -195,11 +210,15 @@ mod tests {
             .unwrap();
         assert!(reg.supports_hmac_secret);
 
-        let again = auth.get_hmac_secret(&reg.credential_id, &SALT_A).unwrap();
+        let again = auth
+            .get_hmac_secret(super::super::RP_ID, &reg.credential_id, &SALT_A)
+            .unwrap();
         // Registration output and a later retrieval must match byte-for-byte,
         // and repeated retrievals must be identical too.
         assert_eq!(reg.hmac_secret, again);
-        let third = auth.get_hmac_secret(&reg.credential_id, &SALT_A).unwrap();
+        let third = auth
+            .get_hmac_secret(super::super::RP_ID, &reg.credential_id, &SALT_A)
+            .unwrap();
         assert_eq!(again, third);
     }
 
@@ -213,7 +232,9 @@ mod tests {
         // A salt differing by a single bit must produce a different secret.
         let mut salt_b = SALT_A;
         salt_b[0] ^= 0x01;
-        let secret_b = auth.get_hmac_secret(&reg.credential_id, &salt_b).unwrap();
+        let secret_b = auth
+            .get_hmac_secret(super::super::RP_ID, &reg.credential_id, &salt_b)
+            .unwrap();
         assert_ne!(reg.hmac_secret, secret_b);
     }
 
@@ -230,8 +251,12 @@ mod tests {
         assert_ne!(reg1.credential_id, reg2.credential_id);
         assert_ne!(reg1.hmac_secret, reg2.hmac_secret);
 
-        let s1 = auth.get_hmac_secret(&reg1.credential_id, &SALT_A).unwrap();
-        let s2 = auth.get_hmac_secret(&reg2.credential_id, &SALT_A).unwrap();
+        let s1 = auth
+            .get_hmac_secret(super::super::RP_ID, &reg1.credential_id, &SALT_A)
+            .unwrap();
+        let s2 = auth
+            .get_hmac_secret(super::super::RP_ID, &reg2.credential_id, &SALT_A)
+            .unwrap();
         assert_ne!(s1, s2);
     }
 
@@ -245,7 +270,9 @@ mod tests {
     #[test]
     fn unknown_credential_is_not_found() {
         let auth = SoftwareAuthenticator::new();
-        let err = auth.get_hmac_secret(b"nope", &SALT_A).unwrap_err();
+        let err = auth
+            .get_hmac_secret(super::super::RP_ID, b"nope", &SALT_A)
+            .unwrap_err();
         assert!(matches!(err, Fido2Error::CredentialNotFound));
     }
 }
