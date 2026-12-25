@@ -1,7 +1,170 @@
-//! Vault lifecycle commands: init, unlock, lock, status, migrate.
+//! Vault lifecycle commands: init, unlock, lock, status.
 
 use crate::cli::ui::*;
 use crate::cli::{agent_bridge, CommandCtx};
+
+pub fn init(
+    ctx: &CommandCtx,
+    name: String,
+    fido2: bool,
+    high_security: bool,
+    cli_password: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Output::info(&format!("Initializing vault '{}'...", name));
+    if fido2 {
+        Output::info("FIDO2 hardware key support enabled");
+    }
+    if high_security {
+        Output::info("Using high-security KDF parameters");
+    }
+
+    // Get master password (from flag or interactive prompt)
+    let password = match cli_password {
+        Some(p) => p,
+        None => Prompts::master_password(true)?,
+    };
+    if password.len() < 8 {
+        return Err("Password must be at least 8 characters".into());
+    }
+
+    let vault_path = ctx.vault_path.clone();
+
+    // Create KDF params with generated salt
+    let mut kdf_params = crate::models::KdfParams::default();
+    if high_security {
+        kdf_params.memory_cost = 131072; // 128 MiB
+        kdf_params.time_cost = 4;
+    }
+    // Generate salt
+    let mut salt = vec![0u8; 32];
+    use rand::RngCore;
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    kdf_params.salt = salt.clone();
+
+    // Derive the master key honoring the stored KDF parameters so the
+    // recorded metadata is truthful and `--high-security` is real. This
+    // keeps the vault interoperable with the GUI/agent, which always
+    // derive from the stored parameters.
+    let master_key =
+        crate::crypto::KeyDeriver::derive_from_password(password.as_bytes(), &kdf_params)
+            .map_err(|e| format!("Key derivation failed: {}", e))?;
+
+    let storage = crate::storage::VaultStorage::create(
+        &vault_path,
+        &name,
+        &master_key,
+        kdf_params.clone(),
+        "local".to_string(),
+    )?;
+
+    // Make the new vault multi-method-ready (v2) from the start, so
+    // recovery keys / YubiKey / GPG unlock work immediately without a
+    // separate `vaultic migrate`. The vault key is the password-derived
+    // master key wrapped under a password KEK — identical to what
+    // `migrate` produces, so `unlock` and the GUI/agent are unaffected.
+    let vault_id = storage
+        .metadata()
+        .map(|m| m.id)
+        .unwrap_or_else(uuid::Uuid::new_v4);
+    drop(storage);
+    crate::migration::write_password_keyring(
+        &vault_path,
+        vault_id,
+        &master_key,
+        password.as_bytes(),
+        &kdf_params,
+    )?;
+
+    Output::success(&format!("Vault created at {:?}", vault_path));
+    Ok(())
+}
+
+pub fn unlock(
+    ctx: &CommandCtx,
+    timeout: u32,
+    cli_password: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let session_mgr = crate::session::SessionManager::new()?;
+
+    // Check if already unlocked
+    if let Some(info) = session_mgr.info() {
+        Output::info(&format!(
+            "Vault already unlocked ({} min remaining)",
+            info.minutes_remaining()
+        ));
+        return Ok(());
+    }
+
+    let vault_path = ctx.vault_path.clone();
+
+    // Check vault exists
+    if !vault_path.exists() {
+        return Err(format!(
+            "Vault not found at {:?}. Run 'vaultic init' first.",
+            vault_path
+        )
+        .into());
+    }
+
+    // Get password (from flag or interactive prompt)
+    let password = match cli_password {
+        Some(p) => p,
+        None => Prompts::master_password(false)?,
+    };
+
+    // Derive and verify the master key. This honors the stored KDF
+    // parameters and transparently falls back to the pre-2.3 legacy
+    // derivation for older CLI vaults whose recorded parameters were
+    // never actually applied.
+    let mut storage = crate::storage::VaultStorage::open(&vault_path)?;
+    let (master_key, was_legacy) = storage.unlock_with_password_ext(password.as_bytes())?;
+
+    // Self-heal a legacy vault: rewrite its KDF metadata to record the
+    // true parameters so future unlocks are single-derivation and the
+    // GUI/agent (which honor the stored parameters) can open it too.
+    // Metadata-only — the vault key is unchanged, nothing is re-encrypted.
+    if was_legacy {
+        match storage.heal_legacy_kdf_params() {
+            Ok(()) => Output::info(
+                "Upgraded legacy KDF metadata to record its true parameters \
+                         (no re-encryption needed).",
+            ),
+            Err(e) => Output::warning(&format!(
+                "Vault unlocked, but could not upgrade its KDF metadata: {}",
+                e
+            )),
+        }
+    }
+
+    // Create session
+    session_mgr.create(&vault_path, &master_key, timeout)?;
+
+    // Drop our sled handle before talking to the agent. sled's
+    // exclusive lock means the agent can't open the same vault while
+    // we hold it; without this drop, notify_agent_unlock fails with
+    // "could not acquire lock". The session file we wrote above
+    // already has everything the CLI needs for subsequent commands.
+    drop(storage);
+
+    // Best-effort: also unlock the daemon if it's running, so the
+    // GUI / browser-extension see the same state. Failure here is a
+    // diagnostic, not a hard error — the CLI itself is unlocked.
+    match agent_bridge::notify_agent_unlock(&vault_path, &master_key) {
+        Ok(true) => {
+            Output::info("Also unlocked vaultic-agent.");
+        }
+        Ok(false) => {} // agent not running; silent
+        Err(e) => {
+            Output::warning(&format!(
+                "CLI unlocked, but agent did not accept unlock: {}",
+                e
+            ));
+        }
+    }
+
+    Output::success(&format!("Vault unlocked for {} minutes", timeout));
+    Ok(())
+}
 
 pub fn lock(_ctx: &CommandCtx) -> Result<(), Box<dyn std::error::Error>> {
     let session_mgr = crate::session::SessionManager::new()?;

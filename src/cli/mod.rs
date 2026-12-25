@@ -19,7 +19,7 @@ use std::io::{self, IsTerminal};
 use std::time::Duration;
 
 use colored::Colorize;
-use dialoguer::{theme::ColorfulTheme, FuzzySelect, Input, Password};
+use dialoguer::{theme::ColorfulTheme, FuzzySelect};
 
 use crate::models::{EntryType, VaultEntry};
 
@@ -41,161 +41,12 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             fido2,
             high_security,
             password: cli_password,
-        } => {
-            Output::info(&format!("Initializing vault '{}'...", name));
-            if fido2 {
-                Output::info("FIDO2 hardware key support enabled");
-            }
-            if high_security {
-                Output::info("Using high-security KDF parameters");
-            }
-
-            // Get master password (from flag or interactive prompt)
-            let password = match cli_password {
-                Some(p) => p,
-                None => Prompts::master_password(true)?,
-            };
-            if password.len() < 8 {
-                return Err("Password must be at least 8 characters".into());
-            }
-
-            let vault_path = default_vault_path(&cli.vault);
-
-            // Create KDF params with generated salt
-            let mut kdf_params = crate::models::KdfParams::default();
-            if high_security {
-                kdf_params.memory_cost = 131072; // 128 MiB
-                kdf_params.time_cost = 4;
-            }
-            // Generate salt
-            let mut salt = vec![0u8; 32];
-            use rand::RngCore;
-            rand::rngs::OsRng.fill_bytes(&mut salt);
-            kdf_params.salt = salt.clone();
-
-            // Derive the master key honoring the stored KDF parameters so the
-            // recorded metadata is truthful and `--high-security` is real. This
-            // keeps the vault interoperable with the GUI/agent, which always
-            // derive from the stored parameters.
-            let master_key =
-                crate::crypto::KeyDeriver::derive_from_password(password.as_bytes(), &kdf_params)
-                    .map_err(|e| format!("Key derivation failed: {}", e))?;
-
-            let storage = crate::storage::VaultStorage::create(
-                &vault_path,
-                &name,
-                &master_key,
-                kdf_params.clone(),
-                "local".to_string(),
-            )?;
-
-            // Make the new vault multi-method-ready (v2) from the start, so
-            // recovery keys / YubiKey / GPG unlock work immediately without a
-            // separate `vaultic migrate`. The vault key is the password-derived
-            // master key wrapped under a password KEK — identical to what
-            // `migrate` produces, so `unlock` and the GUI/agent are unaffected.
-            let vault_id = storage
-                .metadata()
-                .map(|m| m.id)
-                .unwrap_or_else(uuid::Uuid::new_v4);
-            drop(storage);
-            crate::migration::write_password_keyring(
-                &vault_path,
-                vault_id,
-                &master_key,
-                password.as_bytes(),
-                &kdf_params,
-            )?;
-
-            Output::success(&format!("Vault created at {:?}", vault_path));
-            Ok(())
-        }
+        } => handlers::vault::init(&ctx, name, fido2, high_security, cli_password),
 
         Commands::Unlock {
             timeout,
             password: cli_password,
-        } => {
-            let session_mgr = crate::session::SessionManager::new()?;
-
-            // Check if already unlocked
-            if let Some(info) = session_mgr.info() {
-                Output::info(&format!(
-                    "Vault already unlocked ({} min remaining)",
-                    info.minutes_remaining()
-                ));
-                return Ok(());
-            }
-
-            let vault_path = default_vault_path(&cli.vault);
-
-            // Check vault exists
-            if !vault_path.exists() {
-                return Err(format!(
-                    "Vault not found at {:?}. Run 'vaultic init' first.",
-                    vault_path
-                )
-                .into());
-            }
-
-            // Get password (from flag or interactive prompt)
-            let password = match cli_password {
-                Some(p) => p,
-                None => Prompts::master_password(false)?,
-            };
-
-            // Derive and verify the master key. This honors the stored KDF
-            // parameters and transparently falls back to the pre-2.3 legacy
-            // derivation for older CLI vaults whose recorded parameters were
-            // never actually applied.
-            let mut storage = crate::storage::VaultStorage::open(&vault_path)?;
-            let (master_key, was_legacy) = storage.unlock_with_password_ext(password.as_bytes())?;
-
-            // Self-heal a legacy vault: rewrite its KDF metadata to record the
-            // true parameters so future unlocks are single-derivation and the
-            // GUI/agent (which honor the stored parameters) can open it too.
-            // Metadata-only — the vault key is unchanged, nothing is re-encrypted.
-            if was_legacy {
-                match storage.heal_legacy_kdf_params() {
-                    Ok(()) => Output::info(
-                        "Upgraded legacy KDF metadata to record its true parameters \
-                         (no re-encryption needed).",
-                    ),
-                    Err(e) => Output::warning(&format!(
-                        "Vault unlocked, but could not upgrade its KDF metadata: {}",
-                        e
-                    )),
-                }
-            }
-
-            // Create session
-            session_mgr.create(&vault_path, &master_key, timeout)?;
-
-            // Drop our sled handle before talking to the agent. sled's
-            // exclusive lock means the agent can't open the same vault while
-            // we hold it; without this drop, notify_agent_unlock fails with
-            // "could not acquire lock". The session file we wrote above
-            // already has everything the CLI needs for subsequent commands.
-            drop(storage);
-
-            // Best-effort: also unlock the daemon if it's running, so the
-            // GUI / browser-extension see the same state. Failure here is a
-            // diagnostic, not a hard error — the CLI itself is unlocked.
-            match agent_bridge::notify_agent_unlock(&vault_path, &master_key) {
-                Ok(true) => {
-                    Output::info("Also unlocked vaultic-agent.");
-                }
-                Ok(false) => {} // agent not running; silent
-                Err(e) => {
-                    Output::warning(&format!(
-                        "CLI unlocked, but agent did not accept unlock: {}",
-                        e
-                    ));
-                }
-            }
-
-            Output::success(&format!("Vault unlocked for {} minutes", timeout));
-            Ok(())
-        }
+        } => handlers::vault::unlock(&ctx, timeout, cli_password),
 
         Commands::Lock => handlers::vault::lock(&ctx),
 
@@ -215,150 +66,24 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             auto_tag,
             totp_secret,
             totp_uri,
-        } => {
-            // Require unlocked vault
-            let session_mgr = crate::session::SessionManager::new()?;
-            let (vault_path, master_key) = session_mgr
-                .load()
-                .map_err(|_| "Vault is locked. Run 'vaultic unlock' first.")?;
-
-            // Refresh session on activity
-            let _ = session_mgr.refresh(15);
-
-            let password_value = if generate {
-                let pwd = generate_and_display_password(length, true, true, true, true, false);
-                Some(pwd)
-            } else if let Some(p) = password {
-                Some(p)
-            } else {
-                let p = Prompts::password("Password (leave empty for none)")?;
-                if p.is_empty() {
-                    None
-                } else {
-                    Some(p)
-                }
-            };
-
-            // Convert entry type
-            let entry_type = match r#type {
-                EntryTypeArg::Password => crate::models::EntryType::Password,
-                EntryTypeArg::Note => crate::models::EntryType::SecureNote,
-                EntryTypeArg::Card => crate::models::EntryType::CreditCard,
-                EntryTypeArg::Identity => crate::models::EntryType::Identity,
-                EntryTypeArg::Ssh => crate::models::EntryType::SshKey,
-                EntryTypeArg::Api => crate::models::EntryType::ApiKey,
-                EntryTypeArg::Totp => crate::models::EntryType::Totp,
-            };
-
-            // Build entry
-            let mut entry = crate::models::VaultEntry::new(&name, entry_type);
-            if let Some(u) = &username {
-                entry = entry.with_username(u);
-            }
-            if let Some(p) = password_value {
-                entry = entry.with_password(p);
-            }
-            if let Some(u) = &url {
-                entry = entry.with_url(u);
-            }
-            // Parse tags from comma-separated string
-            let mut tag_list: Vec<String> = tags
-                .map(|t| t.split(',').map(|s| s.trim().to_string()).collect())
-                .unwrap_or_default();
-
-            // Auto-suggest tags if enabled
-            if auto_tag {
-                entry = entry.with_tags(tag_list.clone());
-                let suggested_tags = crate::ai::PasswordAi::suggest_tags(&entry);
-                if !suggested_tags.is_empty() {
-                    Output::info(&format!(
-                        "Auto-suggested tags: {}",
-                        suggested_tags.join(", ")
-                    ));
-                    tag_list.extend(suggested_tags);
-                }
-            }
-
-            entry = entry.with_tags(tag_list.clone());
-            entry.folder = folder;
-            entry.favorite = favorite;
-
-            // Add notes
-            if let Some(n) = notes {
-                entry.notes = Some(crate::models::SensitiveString::new(n));
-            }
-
-            // Parse and add custom fields
-            for field_str in fields {
-                if let Some((key, value)) = field_str.split_once('=') {
-                    entry.custom_fields.push(crate::models::CustomField {
-                        name: key.trim().to_string(),
-                        value: crate::models::SensitiveString::new(value.trim()),
-                        is_hidden: true, // Default to hidden for security
-                    });
-                } else {
-                    Output::warning(&format!(
-                        "Invalid field format '{}', expected key=value",
-                        field_str
-                    ));
-                }
-            }
-
-            // Handle TOTP secret/URI
-            if let Some(ref uri) = totp_uri {
-                match crate::totp::Totp::from_uri(uri) {
-                    Ok(totp) => {
-                        entry.totp_secret =
-                            Some(crate::models::SensitiveString::new(totp.secret_base32()));
-                        Output::info(&format!(
-                            "TOTP configured{}",
-                            totp.get_issuer()
-                                .map(|i| format!(" (issuer: {})", i))
-                                .unwrap_or_default()
-                        ));
-                    }
-                    Err(e) => {
-                        Output::error(&format!("Invalid TOTP URI: {}", e));
-                        return Ok(());
-                    }
-                }
-            } else if let Some(ref secret) = totp_secret {
-                match crate::totp::Totp::new(secret) {
-                    Ok(_) => {
-                        entry.totp_secret =
-                            Some(crate::models::SensitiveString::new(secret.clone()));
-                        Output::info("TOTP secret configured");
-                    }
-                    Err(e) => {
-                        Output::error(&format!("Invalid TOTP secret: {}", e));
-                        return Ok(());
-                    }
-                }
-            }
-
-            // Save to vault
-            let mut storage = crate::storage::VaultStorage::open(&vault_path)?;
-            storage.unlock(&master_key)?;
-            storage.add_entry(&entry)?;
-
-            Output::success(&format!("Entry '{}' added", name));
-            if let Some(u) = &username {
-                Output::field("Username", u);
-            }
-            if let Some(u) = &url {
-                Output::field("URL", u);
-            }
-            if !tag_list.is_empty() {
-                Output::field("Tags", &tag_list.join(", "));
-            }
-            if !entry.custom_fields.is_empty() {
-                Output::field("Custom fields", &entry.custom_fields.len().to_string());
-            }
-            if entry.totp_secret.is_some() {
-                Output::field("TOTP", "configured");
-            }
-            Ok(())
-        }
+        } => handlers::entries::add(
+            &ctx,
+            name,
+            r#type,
+            username,
+            password,
+            generate,
+            length,
+            url,
+            tags,
+            folder,
+            favorite,
+            fields,
+            notes,
+            auto_tag,
+            totp_secret,
+            totp_uri,
+        ),
 
         Commands::Get {
             query,
@@ -366,155 +91,7 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             show,
             qr,
             field,
-        } => {
-            let vault_path = default_vault_path(&cli.vault);
-
-            // Try the agent first. If it's unlocked for this vault, we don't
-            // need a CLI session. Falls through to the local sled path on
-            // `None` (agent absent / locked / wrong vault).
-            let entry = match agent_bridge::route_get_entry(&vault_path, &query, |summaries| {
-                let names: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
-                FuzzySelect::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Multiple matches found. Select one:")
-                    .items(&names)
-                    .default(0)
-                    .interact()
-                    .ok()
-            }) {
-                Some(Ok(entry)) => entry,
-                Some(Err(msg)) => {
-                    Output::error(&msg);
-                    return Ok(());
-                }
-                None => {
-                    // Local fallback: requires a CLI session.
-                    let session_mgr = crate::session::SessionManager::new()?;
-                    let (vp, master_key) = session_mgr
-                        .load()
-                        .map_err(|_| "Vault is locked. Run 'vaultic unlock' first.")?;
-                    let _ = session_mgr.refresh(15);
-
-                    let mut storage = crate::storage::VaultStorage::open(&vp)?;
-                    storage.unlock(&master_key)?;
-
-                    let filter = crate::models::SearchFilter {
-                        query: Some(query.clone()),
-                        entry_type: None,
-                        tags: vec![],
-                        folder: None,
-                        favorites_only: false,
-                        needs_rotation: false,
-                        weak_passwords: false,
-                        offset: 0,
-                        limit: Some(10),
-                    };
-                    let entries = storage.search_entries(&filter)?;
-
-                    if entries.is_empty() {
-                        Output::error(&format!("No entry found matching '{}'", query));
-                        return Ok(());
-                    }
-                    if entries.len() == 1 {
-                        entries.into_iter().next().unwrap()
-                    } else {
-                        let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-                        let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
-                            .with_prompt("Multiple matches found. Select one:")
-                            .items(&names)
-                            .default(0)
-                            .interact()?;
-                        entries.into_iter().nth(selection).unwrap()
-                    }
-                }
-            };
-
-            // Handle specific field request
-            if let Some(ref field_name) = field {
-                let value = match field_name.to_lowercase().as_str() {
-                    "password" | "pass" | "p" => entry
-                        .password
-                        .as_ref()
-                        .map(|p| p.expose().to_string())
-                        .unwrap_or_else(|| "(no password)".to_string()),
-                    "username" | "user" | "u" => entry
-                        .username
-                        .clone()
-                        .unwrap_or_else(|| "(no username)".to_string()),
-                    "url" => entry.url.clone().unwrap_or_else(|| "(no url)".to_string()),
-                    "notes" => entry
-                        .notes
-                        .as_ref()
-                        .map(|n| n.expose().to_string())
-                        .unwrap_or_else(|| "(no notes)".to_string()),
-                    "totp" | "otp" => {
-                        if let Some(ref secret) = entry.totp_secret {
-                            match crate::totp::Totp::new(secret.expose()) {
-                                Ok(totp) => match totp.generate() {
-                                    Ok(code) => code,
-                                    Err(_) => "(failed to generate TOTP)".to_string(),
-                                },
-                                Err(_) => "(invalid TOTP secret)".to_string(),
-                            }
-                        } else {
-                            "(no TOTP configured)".to_string()
-                        }
-                    }
-                    _ => {
-                        // Try custom fields
-                        entry
-                            .custom_fields
-                            .iter()
-                            .find(|f| f.name.to_lowercase() == field_name.to_lowercase())
-                            .map(|f| f.value.expose().to_string())
-                            .unwrap_or_else(|| format!("(field '{}' not found)", field_name))
-                    }
-                };
-
-                if copy {
-                    copy_to_clipboard(&value, 30)?;
-                } else {
-                    println!("{}", value);
-                }
-                return Ok(());
-            }
-
-            // Show QR code if requested
-            if qr {
-                if let Some(ref password) = entry.password {
-                    use qrcode::render::unicode;
-                    use qrcode::QrCode;
-
-                    match QrCode::new(password.expose()) {
-                        Ok(code) => {
-                            let qr_string = code
-                                .render::<unicode::Dense1x2>()
-                                .dark_color(unicode::Dense1x2::Light)
-                                .light_color(unicode::Dense1x2::Dark)
-                                .build();
-                            println!("\n{}", qr_string);
-                        }
-                        Err(e) => Output::error(&format!("Failed to generate QR: {}", e)),
-                    }
-                } else {
-                    Output::warning("No password to display as QR");
-                }
-                return Ok(());
-            }
-
-            // Display the entry
-            display_entry(&entry, show);
-
-            // Copy password to clipboard if requested
-            if copy {
-                if let Some(ref password) = entry.password {
-                    copy_to_clipboard(password.expose(), 30)?;
-                } else {
-                    Output::warning("No password to copy");
-                }
-            }
-
-            Ok(())
-        }
+        } => handlers::entries::get(&ctx, query, copy, show, qr, field),
 
         Commands::List {
             query,
@@ -524,266 +101,23 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             needs_rotation,
             weak,
             limit,
-        } => {
-            let vault_path = default_vault_path(&cli.vault);
-
-            let tag_list: Vec<String> = tags
-                .map(|t| t.split(',').map(|s| s.trim().to_string()).collect())
-                .unwrap_or_default();
-
-            let filter = crate::models::SearchFilter {
-                query,
-                entry_type: None,
-                tags: tag_list,
-                folder,
-                favorites_only: favorites,
-                needs_rotation,
-                weak_passwords: weak,
-                offset: 0,
-                limit,
-            };
-
-            // Try the agent first. If it's unlocked for this vault, we don't
-            // need a CLI session — the daemon runs the same filter against
-            // its open vault and returns summaries.
-            match agent_bridge::route_list_filtered(&vault_path, filter.clone()) {
-                Some(Ok(summaries)) => {
-                    display_summaries_table(&summaries);
-                    return Ok(());
-                }
-                Some(Err(msg)) => {
-                    Output::error(&msg);
-                    return Ok(());
-                }
-                None => {
-                    // Fall through to local-session path.
-                }
-            }
-
-            // Local fallback: requires a CLI session.
-            let session_mgr = crate::session::SessionManager::new()?;
-            let (vault_path, master_key) = session_mgr
-                .load()
-                .map_err(|_| "Vault is locked. Run 'vaultic unlock' first.")?;
-            let _ = session_mgr.refresh(15);
-
-            let mut storage = crate::storage::VaultStorage::open(&vault_path)?;
-            storage.unlock(&master_key)?;
-
-            let entries = storage.search_entries(&filter)?;
-            display_entries_table(&entries);
-
-            Ok(())
-        }
+        } => handlers::entries::list(
+            &ctx,
+            query,
+            folder,
+            tags,
+            favorites,
+            needs_rotation,
+            weak,
+            limit,
+        ),
 
         Commands::Edit {
             query,
             interactive: _,
-        } => {
-            // Require unlocked vault
-            let session_mgr = crate::session::SessionManager::new()?;
-            let (vault_path, master_key) = session_mgr
-                .load()
-                .map_err(|_| "Vault is locked. Run 'vaultic unlock' first.")?;
+        } => handlers::entries::edit(&ctx, query),
 
-            // Refresh session
-            let _ = session_mgr.refresh(15);
-
-            let mut storage = crate::storage::VaultStorage::open(&vault_path)?;
-            storage.unlock(&master_key)?;
-
-            // Search for the entry
-            let filter = crate::models::SearchFilter {
-                query: Some(query.clone()),
-                entry_type: None,
-                tags: vec![],
-                folder: None,
-                favorites_only: false,
-                needs_rotation: false,
-                weak_passwords: false,
-                offset: 0,
-                limit: Some(10),
-            };
-
-            let entries = storage.search_entries(&filter)?;
-
-            if entries.is_empty() {
-                Output::error(&format!("No entry found matching '{}'", query));
-                return Ok(());
-            }
-
-            // If multiple matches, let user choose
-            let mut entry = if entries.len() == 1 {
-                entries.into_iter().next().unwrap()
-            } else {
-                let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-                let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Multiple matches found. Select one to edit:")
-                    .items(&names)
-                    .default(0)
-                    .interact()?;
-                entries.into_iter().nth(selection).unwrap()
-            };
-
-            // Show current values and allow editing
-            Output::info(&format!(
-                "Editing '{}' (press Enter to keep current value)",
-                entry.name
-            ));
-            println!();
-
-            // Edit name
-            let new_name: String = Input::with_theme(&ColorfulTheme::default())
-                .with_prompt("Name")
-                .default(entry.name.clone())
-                .interact_text()?;
-            entry.name = new_name;
-
-            // Edit username
-            let current_username = entry.username.clone().unwrap_or_default();
-            let new_username: String = Input::with_theme(&ColorfulTheme::default())
-                .with_prompt("Username")
-                .default(current_username)
-                .allow_empty(true)
-                .interact_text()?;
-            entry.username = if new_username.is_empty() {
-                None
-            } else {
-                Some(new_username)
-            };
-
-            // Edit password
-            if Prompts::confirm("Change password?", false)? {
-                let new_password = Password::with_theme(&ColorfulTheme::default())
-                    .with_prompt("New password")
-                    .allow_empty_password(true)
-                    .interact()?;
-                if !new_password.is_empty() {
-                    // Save old password to history
-                    if let Some(ref old_password) = entry.password {
-                        entry
-                            .password_history
-                            .push(crate::models::PasswordHistoryEntry {
-                                password: old_password.clone(),
-                                changed_at: chrono::Utc::now(),
-                            });
-                    }
-                    entry.password = Some(crate::models::SensitiveString::new(new_password));
-                    entry.password_changed_at = Some(chrono::Utc::now());
-                }
-            }
-
-            // Edit URL
-            let current_url = entry.url.clone().unwrap_or_default();
-            let new_url: String = Input::with_theme(&ColorfulTheme::default())
-                .with_prompt("URL")
-                .default(current_url)
-                .allow_empty(true)
-                .interact_text()?;
-            entry.url = if new_url.is_empty() {
-                None
-            } else {
-                Some(new_url)
-            };
-
-            // Edit tags
-            let current_tags = entry.tags.join(", ");
-            let new_tags: String = Input::with_theme(&ColorfulTheme::default())
-                .with_prompt("Tags (comma-separated)")
-                .default(current_tags)
-                .allow_empty(true)
-                .interact_text()?;
-            entry.tags = new_tags
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            // Edit folder
-            let current_folder = entry.folder.clone().unwrap_or_default();
-            let new_folder: String = Input::with_theme(&ColorfulTheme::default())
-                .with_prompt("Folder")
-                .default(current_folder)
-                .allow_empty(true)
-                .interact_text()?;
-            entry.folder = if new_folder.is_empty() {
-                None
-            } else {
-                Some(new_folder)
-            };
-
-            // Toggle favorite
-            entry.favorite = Prompts::confirm("Favorite?", entry.favorite)?;
-
-            // Update timestamp
-            entry.updated_at = chrono::Utc::now();
-
-            // Save the entry
-            storage.update_entry(&entry)?;
-            Output::success(&format!("Updated '{}'", entry.name));
-            Ok(())
-        }
-
-        Commands::Delete { query, force } => {
-            // Require unlocked vault
-            let session_mgr = crate::session::SessionManager::new()?;
-            let (vault_path, master_key) = session_mgr
-                .load()
-                .map_err(|_| "Vault is locked. Run 'vaultic unlock' first.")?;
-
-            // Refresh session
-            let _ = session_mgr.refresh(15);
-
-            let mut storage = crate::storage::VaultStorage::open(&vault_path)?;
-            storage.unlock(&master_key)?;
-
-            // Search for the entry
-            let filter = crate::models::SearchFilter {
-                query: Some(query.clone()),
-                entry_type: None,
-                tags: vec![],
-                folder: None,
-                favorites_only: false,
-                needs_rotation: false,
-                weak_passwords: false,
-                offset: 0,
-                limit: Some(10),
-            };
-
-            let entries = storage.search_entries(&filter)?;
-
-            if entries.is_empty() {
-                Output::error(&format!("No entry found matching '{}'", query));
-                return Ok(());
-            }
-
-            // If multiple matches, let user choose
-            let entry = if entries.len() == 1 {
-                entries.into_iter().next().unwrap()
-            } else {
-                let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-                let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Multiple matches found. Select one to delete:")
-                    .items(&names)
-                    .default(0)
-                    .interact()?;
-                entries.into_iter().nth(selection).unwrap()
-            };
-
-            // Confirm deletion
-            if !force {
-                let confirm = Prompts::confirm(&format!("Delete '{}'?", entry.name), false)?;
-                if !confirm {
-                    Output::info("Cancelled");
-                    return Ok(());
-                }
-            }
-
-            // Delete the entry
-            storage.delete_entry(&entry.id)?;
-            Output::success(&format!("Deleted '{}'", entry.name));
-            Ok(())
-        }
+        Commands::Delete { query, force } => handlers::entries::delete(&ctx, query, force),
 
         Commands::Generate {
             length,
@@ -794,144 +128,19 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             passphrase,
             words,
             copy,
-        } => {
-            if passphrase {
-                Output::info(&format!("Generating {}-word passphrase...", words));
-                let generator =
-                    crate::crypto::PasswordGenerator::new(words * 5).with_lowercase(true);
-                println!("\n  {}\n", generator.generate());
-            } else {
-                generate_and_display_password(
-                    length,
-                    !no_uppercase,
-                    !no_lowercase,
-                    !no_digits,
-                    !no_symbols,
-                    copy,
-                );
-            }
-            Ok(())
-        }
+        } => handlers::generate::generate(
+            &ctx,
+            length,
+            no_uppercase,
+            no_lowercase,
+            no_digits,
+            no_symbols,
+            passphrase,
+            words,
+            copy,
+        ),
 
-        Commands::Search { query } => {
-            let vault_path = default_vault_path(&cli.vault);
-
-            let filter = crate::models::SearchFilter {
-                query: query.clone(),
-                entry_type: None,
-                tags: vec![],
-                folder: None,
-                favorites_only: false,
-                needs_rotation: false,
-                weak_passwords: false,
-                offset: 0,
-                limit: None,
-            };
-
-            // Try the agent first: list_filtered to populate the picker,
-            // then get_entry_by_id for the selected row's full record.
-            match agent_bridge::route_list_filtered(&vault_path, filter.clone()) {
-                Some(Ok(summaries)) => {
-                    if summaries.is_empty() {
-                        if let Some(ref q) = query {
-                            Output::warning(&format!("No entries found matching '{}'", q));
-                        } else {
-                            Output::warning("No entries in vault");
-                        }
-                        return Ok(());
-                    }
-                    let names: Vec<String> = summaries
-                        .iter()
-                        .map(|s| {
-                            let username = s.username.as_deref().unwrap_or("-");
-                            format!("{} ({})", s.name, username)
-                        })
-                        .collect();
-                    let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
-                        .with_prompt("Search entries")
-                        .items(&names)
-                        .default(0)
-                        .interact()?;
-                    let id = summaries[selection].id;
-                    let entry = match agent_bridge::route_get_entry_by_id(&vault_path, id) {
-                        Some(Ok(e)) => e,
-                        Some(Err(msg)) => {
-                            Output::error(&msg);
-                            return Ok(());
-                        }
-                        None => {
-                            // Agent went away between the list and the fetch.
-                            // Honest failure rather than a silent fall-through
-                            // to a stale local session — the user picked from
-                            // the agent's view, so re-running is the right
-                            // call.
-                            Output::error("Agent stopped responding mid-search; please retry.");
-                            return Ok(());
-                        }
-                    };
-                    display_entry(&entry, false);
-                    if let Some(ref password) = entry.password {
-                        if Prompts::confirm("Copy password to clipboard?", true)? {
-                            copy_to_clipboard(password.expose(), 30)?;
-                        }
-                    }
-                    return Ok(());
-                }
-                Some(Err(msg)) => {
-                    Output::error(&msg);
-                    return Ok(());
-                }
-                None => {
-                    // Fall through to local-session path.
-                }
-            }
-
-            // Local fallback: requires a CLI session.
-            let session_mgr = crate::session::SessionManager::new()?;
-            let (vault_path, master_key) = session_mgr
-                .load()
-                .map_err(|_| "Vault is locked. Run 'vaultic unlock' first.")?;
-            let _ = session_mgr.refresh(15);
-
-            let mut storage = crate::storage::VaultStorage::open(&vault_path)?;
-            storage.unlock(&master_key)?;
-
-            let entries = storage.search_entries(&filter)?;
-
-            if entries.is_empty() {
-                if let Some(ref q) = query {
-                    Output::warning(&format!("No entries found matching '{}'", q));
-                } else {
-                    Output::warning("No entries in vault");
-                }
-                return Ok(());
-            }
-
-            let names: Vec<String> = entries
-                .iter()
-                .map(|e| {
-                    let username = e.username.as_deref().unwrap_or("-");
-                    format!("{} ({})", e.name, username)
-                })
-                .collect();
-
-            let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
-                .with_prompt("Search entries")
-                .items(&names)
-                .default(0)
-                .interact()?;
-
-            let entry = &entries[selection];
-            display_entry(entry, false);
-
-            if let Some(ref password) = entry.password {
-                if Prompts::confirm("Copy password to clipboard?", true)? {
-                    copy_to_clipboard(password.expose(), 30)?;
-                }
-            }
-
-            Ok(())
-        }
+        Commands::Search { query } => handlers::entries::search(&ctx, query),
 
         Commands::Share {
             query,
