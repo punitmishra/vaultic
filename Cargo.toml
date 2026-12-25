@@ -95,6 +95,26 @@ whoami = "1.6.1"
 rmcp = { version = "0.1", features = ["server", "transport-io"] }
 schemars = "0.8"
 
+# OS keychain for the session-mixing secret (graceful fallback when absent).
+# Backend is selected per-target below so headless builds degrade cleanly.
+keyring = { version = "3", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+# async-secret-service uses the pure-Rust zbus backend (crypto-rust + async-io),
+# so the default Linux build needs NO C system lib. `sync-secret-service` was
+# avoided because it pulls dbus-secret-service -> libdbus-sys, requiring
+# libdbus-1-dev at build time. The keyring Entry API stays synchronous; zbus's
+# async calls are driven by its own async-io executor, safe to call from the
+# synchronous CLI path. A running Secret Service daemon is only needed at
+# runtime; its absence (e.g. headless CI) falls back gracefully to machine-only.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "crypto-rust", "async-io"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
 [dev-dependencies]
 tempfile = "3.14"
 criterion = "0.5"
