@@ -17,16 +17,22 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use std::fmt;
+
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use zeroize::ZeroizeOnDrop;
 
 use super::{DeviceInfo, Fido2Error, Fido2Result};
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Outcome of registering a new credential via [`Authenticator::make_credential`].
-#[derive(Debug, Clone)]
+///
+/// Holds a derived 32-byte secret, so it deliberately does not derive `Debug`
+/// (a manual, redacting impl is provided) and zeroizes its fields on drop.
+#[derive(Clone, ZeroizeOnDrop)]
 pub struct RegisteredCredential {
     /// Opaque credential handle, later passed to [`Authenticator::get_hmac_secret`].
     pub credential_id: Vec<u8>,
@@ -34,6 +40,16 @@ pub struct RegisteredCredential {
     pub supports_hmac_secret: bool,
     /// The `hmac-secret` output for the salt supplied at registration time.
     pub hmac_secret: [u8; 32],
+}
+
+impl fmt::Debug for RegisteredCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisteredCredential")
+            .field("credential_id", &self.credential_id)
+            .field("supports_hmac_secret", &self.supports_hmac_secret)
+            .field("hmac_secret", &"[redacted; 32 bytes]")
+            .finish()
+    }
 }
 
 /// The CTAP2 operations the vault unlock flow depends on.
@@ -76,6 +92,10 @@ fn hmac_secret(cred_random: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
 }
 
 /// In-memory CredRandom + metadata for one software credential.
+///
+/// The CredRandom is a derived secret, so the struct zeroizes its fields on
+/// drop and never derives `Debug`.
+#[derive(ZeroizeOnDrop)]
 struct SoftwareCredential {
     cred_random: [u8; 32],
     #[allow(dead_code)]
