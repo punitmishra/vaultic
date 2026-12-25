@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::agent::protocol::{EntrySummary, PongView, StatusView, TotpView};
 use crate::gui::theme::Theme;
 use crate::gui::worker::{Command, Event};
-use crate::models::VaultEntry;
+use crate::models::{EntryType, SensitiveString, VaultEntry};
 
 /// Top-level connection state. Determines which screen to draw.
 #[derive(Debug, Default)]
@@ -96,6 +96,123 @@ struct UnlockedState {
     /// Set true when the search box should grab focus this frame (the user
     /// pressed `/` from the list, etc.).
     focus_search_next_frame: bool,
+    /// State of the add/edit entry editor modal.
+    editor: EditorMode,
+    /// When set, the id of an entry awaiting delete confirmation.
+    confirm_delete: Option<Uuid>,
+    /// Inline error from the most recent add/edit mutation, shown in the
+    /// open editor form.
+    editor_error: Option<String>,
+    /// True while an add/edit command is in flight (disables Save, shows a
+    /// spinner); cleared when `EntrySaved`/`EntryMutationFailed` arrives.
+    editor_busy: bool,
+}
+
+/// State of the entry editor modal. `Closed` draws nothing; `Creating` holds
+/// a fresh draft; `Editing` holds the target id plus a draft seeded from the
+/// loaded `VaultEntry` so fields absent from the form (created_at,
+/// password_history, custom_fields) survive the round-trip.
+#[derive(Debug, Default, Clone)]
+pub(crate) enum EditorMode {
+    #[default]
+    Closed,
+    Creating(EntryDraft),
+    Editing(Uuid, EntryDraft),
+}
+
+/// Editable, stringly-typed mirror of the subset of [`VaultEntry`] fields the
+/// GUI form exposes. `tags` is a comma-separated string; empty strings map to
+/// `None` on the way back into a `VaultEntry`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct EntryDraft {
+    pub name: String,
+    pub username: String,
+    pub password: String,
+    pub url: String,
+    pub tags: String,
+    pub folder: String,
+    pub favorite: bool,
+    pub notes: String,
+    pub totp_secret: String,
+}
+
+/// Trim and map an empty string to `None`.
+fn non_empty(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+impl EntryDraft {
+    /// Seed a draft from an existing entry (for the Editing path).
+    pub(crate) fn from_entry(entry: &VaultEntry) -> Self {
+        Self {
+            name: entry.name.clone(),
+            username: entry.username.clone().unwrap_or_default(),
+            password: entry
+                .password
+                .as_ref()
+                .map(|p| p.expose().to_string())
+                .unwrap_or_default(),
+            url: entry.url.clone().unwrap_or_default(),
+            tags: entry.tags.join(", "),
+            folder: entry.folder.clone().unwrap_or_default(),
+            favorite: entry.favorite,
+            notes: entry
+                .notes
+                .as_ref()
+                .map(|n| n.expose().to_string())
+                .unwrap_or_default(),
+            totp_secret: entry
+                .totp_secret
+                .as_ref()
+                .map(|t| t.expose().to_string())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// True when the required `name` field is present.
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.name.trim().is_empty()
+    }
+
+    /// Overwrite the editable fields of `entry` from this draft.
+    fn apply_fields(&self, entry: &mut VaultEntry) {
+        entry.name = self.name.trim().to_string();
+        entry.username = non_empty(&self.username);
+        entry.password = non_empty(&self.password).map(SensitiveString::from);
+        entry.url = non_empty(&self.url);
+        entry.tags = self
+            .tags
+            .split(',')
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect();
+        entry.folder = non_empty(&self.folder);
+        entry.favorite = self.favorite;
+        entry.notes = non_empty(&self.notes).map(SensitiveString::from);
+        entry.totp_secret = non_empty(&self.totp_secret).map(SensitiveString::from);
+    }
+
+    /// Build a brand-new `VaultEntry` from the draft (for the Creating path).
+    pub(crate) fn to_new_entry(&self) -> VaultEntry {
+        let mut entry = VaultEntry::new(self.name.trim(), EntryType::Password);
+        self.apply_fields(&mut entry);
+        entry
+    }
+
+    /// Build an edited `VaultEntry` by cloning `base` (preserving created_at,
+    /// password_history, custom_fields, etc.) and overwriting the editable
+    /// fields.
+    pub(crate) fn to_edited_entry(&self, base: &VaultEntry) -> VaultEntry {
+        let mut entry = base.clone();
+        self.apply_fields(&mut entry);
+        entry
+    }
 }
 
 #[derive(Debug)]
@@ -229,6 +346,51 @@ impl VaulticGui {
                         self.unlocked.totp = Some((id, view));
                     }
                 }
+                Event::EntrySaved { id } => {
+                    // Close the editor and select the stored entry so the
+                    // detail pane loads it (the list refresh arrives via a
+                    // following Event::Entries).
+                    self.unlocked.editor = EditorMode::Closed;
+                    self.unlocked.editor_error = None;
+                    self.unlocked.editor_busy = false;
+                    if self.unlocked.selected_id != Some(id) {
+                        self.unlocked.selected_id = Some(id);
+                        self.unlocked.totp = None;
+                        self.unlocked.last_totp_request_at = None;
+                    }
+                    // Force a fresh load so edits are reflected immediately.
+                    self.unlocked.detail = None;
+                    self.unlocked.password_revealed = false;
+                    let _ = self.cmd_tx.send(Command::LoadEntry { id });
+                }
+                Event::EntryDeleted { id } => {
+                    self.unlocked.confirm_delete = None;
+                    if self.unlocked.selected_id == Some(id) {
+                        self.unlocked.selected_id = None;
+                        self.unlocked.detail = None;
+                        self.unlocked.password_revealed = false;
+                        self.unlocked.totp = None;
+                        self.unlocked.last_totp_request_at = None;
+                    }
+                }
+                Event::EntryMutationFailed { reason } => {
+                    self.unlocked.editor_busy = false;
+                    self.unlocked.confirm_delete = None;
+                    if matches!(
+                        self.unlocked.editor,
+                        EditorMode::Creating(_) | EditorMode::Editing(_, _)
+                    ) {
+                        // The editor is open — show the error inline there.
+                        self.unlocked.editor_error = Some(reason);
+                    } else {
+                        // A delete (or an editor the user already closed) —
+                        // surface it as a transient toast.
+                        self.unlocked.toast = Some(Toast {
+                            message: reason,
+                            shown_at: Instant::now(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -336,5 +498,81 @@ fn default_vault_path() -> PathBuf {
         home.join(".vaultic")
     } else {
         PathBuf::from(".vaultic")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_empty_trims_and_nullifies() {
+        assert_eq!(non_empty("  "), None);
+        assert_eq!(non_empty(""), None);
+        assert_eq!(non_empty("  hi "), Some("hi".to_string()));
+    }
+
+    #[test]
+    fn draft_is_valid_requires_name() {
+        let mut d = EntryDraft::default();
+        assert!(!d.is_valid());
+        d.name = "   ".to_string();
+        assert!(!d.is_valid());
+        d.name = "Example".to_string();
+        assert!(d.is_valid());
+    }
+
+    #[test]
+    fn to_new_entry_maps_fields_and_empties_to_none() {
+        let draft = EntryDraft {
+            name: "  GitHub  ".to_string(),
+            username: "octocat".to_string(),
+            password: "hunter2".to_string(),
+            url: "".to_string(),
+            tags: "dev, , vcs ".to_string(),
+            folder: "  ".to_string(),
+            favorite: true,
+            notes: "a note".to_string(),
+            totp_secret: "".to_string(),
+        };
+        let entry = draft.to_new_entry();
+        assert_eq!(entry.name, "GitHub");
+        assert_eq!(entry.username.as_deref(), Some("octocat"));
+        assert_eq!(entry.password.as_ref().map(|p| p.expose()), Some("hunter2"));
+        assert_eq!(entry.url, None);
+        assert_eq!(entry.tags, vec!["dev".to_string(), "vcs".to_string()]);
+        assert_eq!(entry.folder, None);
+        assert!(entry.favorite);
+        assert_eq!(entry.notes.as_ref().map(|n| n.expose()), Some("a note"));
+        assert!(entry.totp_secret.is_none());
+    }
+
+    #[test]
+    fn from_entry_then_to_edited_preserves_hidden_fields() {
+        // Seed a base entry with history and custom data not in the form.
+        let mut base = VaultEntry::new("Old", EntryType::Password);
+        base.set_password("first");
+        base.set_password("second"); // pushes "first" into history
+        let original_id = base.id;
+        let original_created = base.created_at;
+        let history_len = base.password_history.len();
+        assert!(history_len >= 1);
+
+        // Edit via the draft: rename + change password.
+        let mut draft = EntryDraft::from_entry(&base);
+        assert_eq!(draft.name, "Old");
+        assert_eq!(draft.password, "second");
+        draft.name = "New".to_string();
+        draft.password = "third".to_string();
+
+        let edited = draft.to_edited_entry(&base);
+        // Editable fields updated.
+        assert_eq!(edited.name, "New");
+        assert_eq!(edited.password.as_ref().map(|p| p.expose()), Some("third"));
+        // Hidden fields preserved from the base (server is authoritative on
+        // history, but the local clone must not drop what it carried).
+        assert_eq!(edited.id, original_id);
+        assert_eq!(edited.created_at, original_created);
+        assert_eq!(edited.password_history.len(), history_len);
     }
 }
