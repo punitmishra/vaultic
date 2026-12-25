@@ -49,7 +49,6 @@ pub mod ai;
 pub mod cli;
 pub mod crypto;
 pub mod export;
-#[cfg(feature = "fido2")]
 pub mod fido2;
 #[cfg(feature = "gpg")]
 pub mod gpg;
