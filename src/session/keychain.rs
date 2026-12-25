@@ -46,9 +46,12 @@ impl SessionSecretProvider for KeyringSecretProvider {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
                 if bytes.len() == 32 {
-                    let mut key = [0u8; 32];
+                    // Wrap the intermediate copy in `Zeroizing` so the local
+                    // stack buffer is wiped on drop; the returned value is the
+                    // caller-owned secret (zeroized by `SessionManager` on drop).
+                    let mut key = Zeroizing::new([0u8; 32]);
                     key.copy_from_slice(&bytes);
-                    Some(key)
+                    Some(*key)
                 } else {
                     // Malformed existing entry — do not clobber it, just fall back.
                     None
