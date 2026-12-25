@@ -190,67 +190,6 @@ impl VaultSession {
     }
 }
 
-/// Error type for the library
-#[derive(Debug, thiserror::Error)]
-pub enum VaulticError {
-    /// Storage errors
-    #[error("Storage error: {0}")]
-    Storage(#[from] storage::StorageError),
-
-    /// Crypto errors
-    #[error("Crypto error: {0}")]
-    Crypto(#[from] crypto::CryptoError),
-
-    /// FIDO2 errors
-    #[cfg(feature = "fido2")]
-    #[error("FIDO2 error: {0}")]
-    Fido2(#[from] fido2::Fido2Error),
-
-    /// Sharing errors
-    #[error("Sharing error: {0}")]
-    Sharing(#[from] sharing::SharingError),
-
-    /// GPG errors
-    #[cfg(feature = "gpg")]
-    #[error("GPG error: {0}")]
-    Gpg(#[from] gpg::GpgError),
-
-    /// AI errors
-    #[error("AI error: {0}")]
-    Ai(#[from] ai::AiError),
-
-    /// Export errors
-    #[error("Export error: {0}")]
-    Export(#[from] export::ExportError),
-
-    /// Import errors
-    #[error("Import error: {0}")]
-    Import(#[from] import::ImportError),
-
-    /// IO errors
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-
-    /// Session timeout
-    #[error("Session timed out")]
-    SessionTimeout,
-
-    /// Vault locked
-    #[error("Vault is locked")]
-    VaultLocked,
-
-    /// Entry not found
-    #[error("Entry not found: {0}")]
-    EntryNotFound(String),
-
-    /// Invalid configuration
-    #[error("Invalid configuration: {0}")]
-    InvalidConfig(String),
-}
-
-/// Result type for the library
-pub type VaulticResult<T> = Result<T, VaulticError>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
