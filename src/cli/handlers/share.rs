@@ -129,11 +129,18 @@ fn create(
             Output::success(&format!("Wrote share artifact to {}", path.display()));
         }
         None => {
-            // Print the self-contained link, and keep the QR display.
+            // Print the self-contained link for the recipient to receive.
             let link = envelope.to_link();
             println!();
             Output::info(&format!("Share link: {}", link));
         }
+    }
+
+    if one_time {
+        println!();
+        Output::info(
+            "Note: --one-time is enforced only for agent-mediated retrieval; exported files and links can be received more than once.",
+        );
     }
 
     Ok(())
@@ -152,6 +159,21 @@ fn receive(
     // when it names an existing path; otherwise parse it as a link.
     let as_file = from_file || std::path::Path::new(&input).is_file();
     let envelope = if as_file {
+        // Mirror `sharing::MAX_ENVELOPE_BYTES` (512 KiB). That constant is
+        // private to the sharing module, so keep an equal local cap here and
+        // reject an over-size file *before* reading it. Otherwise
+        // `std::fs::read` would allocate the entire attacker-named file into
+        // memory before `from_bytes` ever applied its cap, letting a multi-GB
+        // file OOM/abort the process.
+        const MAX_ENVELOPE_BYTES: u64 = 512 * 1024;
+        let len = std::fs::metadata(&input)?.len();
+        if len > MAX_ENVELOPE_BYTES {
+            return Err(format!(
+                "Share file is too large ({} bytes; max {} bytes)",
+                len, MAX_ENVELOPE_BYTES
+            )
+            .into());
+        }
         let bytes = std::fs::read(&input)?;
         ShareEnvelope::from_bytes(&bytes)?
     } else {
@@ -173,7 +195,10 @@ fn receive(
     if let Some(username) = &entry.username {
         println!("  Username: {}", username);
     }
-    Output::info("Stored with tags: imported, from:<sender>");
+    Output::info(&format!(
+        "Stored with tags: imported, from:{}",
+        data.sender_name
+    ));
 
     Ok(())
 }
