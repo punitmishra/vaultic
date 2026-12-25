@@ -13,23 +13,50 @@
 //! | Signatures | Ed25519 | 256-bit |
 //! | Key expansion | HKDF-SHA256 | Variable |
 //!
-//! # Key Hierarchy (v2)
+//! # Key derivation and the master key
 //!
-//! Vaultic v2 uses a key hierarchy that supports multiple unlock methods:
+//! There is **no random "data key"**. The vault master key ([`MasterKey`]) is
+//! *derived deterministically from the password* with Argon2id
+//! ([`KeyDeriver::derive_from_password`]); the same password and recorded
+//! [`KdfParams`](crate::models::KdfParams) always reproduce the same 256-bit
+//! key. Two subkeys are then HKDF-SHA256-expanded from it
+//! ([`MasterKey::derive_keys`]) — an encryption key and an auth key — with
+//! domain-separation labels (`vaultic-encryption-key-v1` /
+//! `vaultic-auth-key-v1`). Entry data is encrypted with the encryption subkey.
+//!
+//! Argon2id runs with configurable parameters:
+//! - Memory: 64 MiB (default) to 256 MiB (high security)
+//! - Iterations: 3 (default) to 8 (high security)
+//! - Parallelism: 4 threads
+//!
+//! # Symmetric encryption
+//!
+//! All ciphertext is produced by XChaCha20-Poly1305 (AEAD). [`Cipher`] generates
+//! a fresh random 192-bit (24-byte) nonce per message and **prepends** it to the
+//! ciphertext (`nonce ‖ ciphertext ‖ tag`); decryption splits the nonce back off.
+//! The Poly1305 tag authenticates the message, so any tampering — of the nonce,
+//! the body, or the tag — makes decryption fail rather than return garbage.
+//!
+//! # Multi-method unlock key hierarchy (v2)
+//!
+//! The [`keys`] module ([`VaultKey`](keys::VaultKey),
+//! [`KeyEncryptionKey`](keys::KeyEncryptionKey),
+//! [`VaultKeyring`](keys::VaultKeyring)) layers an optional key hierarchy on top
+//! to support unlocking the *same* vault by several independent methods:
 //!
 //! ```text
-//! ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-//! │Master Password│  │Recovery Key  │  │ YubiKey/FIDO │
-//! │  (Argon2id)  │  │  (BIP39 24w) │  │   (HMAC)     │
-//! └──────┬───────┘  └──────┬───────┘  └──────┬───────┘
-//!        │                 │                 │
-//!        ▼                 ▼                 ▼
+//! ┌───────────────┐  ┌──────────────┐  ┌──────────────┐
+//! │Master Password│  │ Recovery Key │  │ YubiKey/FIDO │
+//! │  (Argon2id)   │  │  (BIP39 24w) │  │   (HMAC)     │
+//! └──────┬────────┘  └──────┬───────┘  └──────┬───────┘
+//!        │   each derives a KEK (Key Encryption Key)   │
+//!        ▼                  ▼                  ▼
 //! ┌─────────────────────────────────────────────────────────┐
-//! │              Key Encryption Keys (KEKs)                  │
+//! │   each KEK WRAPS (encrypts) the one shared Vault Key      │
 //! └─────────────────────────┬───────────────────────────────┘
 //!                           ▼
 //!                  ┌─────────────────┐
-//!                  │   Vault Key     │  Random 256-bit
+//!                  │   Vault Key     │  unwrapped by any enrolled method
 //!                  └────────┬────────┘
 //!                           ▼
 //!                  ┌─────────────────┐
@@ -38,12 +65,15 @@
 //!                  └─────────────────┘
 //! ```
 //!
-//! # Key Derivation
+//! Here the Vault Key is generated once and then *wrapped* (encrypted) once per
+//! enrolled unlock method, so password / recovery key / hardware token each
+//! unwrap the identical Vault Key.
 //!
-//! Passwords are processed through Argon2id with configurable parameters:
-//! - Memory: 64 MiB (default) to 256 MiB (high security)
-//! - Iterations: 3 (default) to 8 (high security)
-//! - Parallelism: 4 threads
+//! # Password rotation
+//!
+//! Changing the master password is done by **export → import into a fresh
+//! vault**: there is intentionally no in-place re-encryption of an existing
+//! vault's entries under a new key.
 //!
 //! # Example
 //!
@@ -53,7 +83,8 @@
 //! // Generate a strong password
 //! let password = PasswordGenerator::new(20).generate();
 //!
-//! // Encrypt data
+//! // Encrypt data. (The all-zero key here is only an illustration of the
+//! // Cipher API — real keys come from KeyDeriver::derive_from_password.)
 //! let key = MasterKey::from_bytes([0u8; 32]);
 //! let cipher = Cipher::new(key.as_bytes());
 //! let encrypted = cipher.encrypt(b"secret data").unwrap();
@@ -869,5 +900,242 @@ mod tests {
             kp.exchange_public_key().as_bytes(),
         );
         assert_eq!(recomputed, kp.fingerprint());
+    }
+
+    // ========================================================================
+    // AEAD integrity tests (TH2)
+    //
+    // The happy-path `test_encrypt_decrypt` above proves nothing about
+    // authentication. These tests assert that XChaCha20-Poly1305 actually
+    // rejects tampered nonce/ciphertext/tag, wrong keys, altered AAD and
+    // truncated input. They use a REAL random key, never [0u8; 32], so
+    // swapping the AEAD for any non-authenticating transform fails them.
+    // ========================================================================
+
+    /// Build a Cipher from a fresh random master key's encryption subkey.
+    /// Never uses an all-zero key.
+    fn random_cipher() -> Cipher {
+        let derived = MasterKey::generate().derive_keys();
+        Cipher::new(&derived.encryption_key)
+    }
+
+    #[test]
+    fn test_decrypt_rejects_tampered_ciphertext_body() {
+        let cipher = random_cipher();
+        let plaintext = b"the quick brown fox jumps over the lazy dog";
+        let ct = cipher.encrypt(plaintext).unwrap();
+
+        // Sanity: the untampered ciphertext still roundtrips.
+        assert_eq!(cipher.decrypt(&ct).unwrap().as_slice(), plaintext);
+
+        // The body (incl. the trailing Poly1305 tag) starts at index 24,
+        // past the prepended 24-byte nonce. Flip bits at several positions
+        // and bit offsets; AEAD must reject every one.
+        let body_positions = [24, 25, 24 + (ct.len() - 24) / 2, ct.len() - 1];
+        for &pos in &body_positions {
+            for bit in [0x01u8, 0x40, 0x80] {
+                let mut tampered = ct.clone();
+                tampered[pos] ^= bit;
+                assert!(
+                    matches!(
+                        cipher.decrypt(&tampered),
+                        Err(CryptoError::DecryptionFailed(_))
+                    ),
+                    "flipping bit {bit:#x} at body index {pos} must fail authentication"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_decrypt_rejects_tampered_nonce() {
+        let cipher = random_cipher();
+        let ct = cipher.encrypt(b"nonce tamper target").unwrap();
+
+        // Every byte of the 24-byte prepended nonce is authenticated context;
+        // flipping any of it must make decryption fail.
+        for pos in 0..24 {
+            let mut tampered = ct.clone();
+            tampered[pos] ^= 0x01;
+            assert!(
+                matches!(
+                    cipher.decrypt(&tampered),
+                    Err(CryptoError::DecryptionFailed(_))
+                ),
+                "flipping nonce byte {pos} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decrypt_rejects_short_input() {
+        let cipher = random_cipher();
+        // Anything shorter than the 24-byte nonce can't even be parsed.
+        for len in [0usize, 1, 10, 23] {
+            let short = vec![0u8; len];
+            assert!(matches!(
+                cipher.decrypt(&short),
+                Err(CryptoError::InvalidNonceLength)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_decrypt_rejects_dropped_tag_byte() {
+        let cipher = random_cipher();
+        let ct = cipher.encrypt(b"drop the last tag byte").unwrap();
+        // Removing the final byte truncates the Poly1305 tag -> auth fails.
+        let truncated = &ct[..ct.len() - 1];
+        assert!(matches!(
+            cipher.decrypt(truncated),
+            Err(CryptoError::DecryptionFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_decrypt_rejects_wrong_key() {
+        let cipher = random_cipher();
+        let ct = cipher.encrypt(b"encrypted under one key").unwrap();
+
+        // A different random key must never decrypt the ciphertext.
+        let other = random_cipher();
+        assert!(matches!(
+            other.decrypt(&ct),
+            Err(CryptoError::DecryptionFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_encrypt_aad_roundtrip_and_tamper() {
+        let cipher = random_cipher();
+        let plaintext = b"associated-data payload";
+        let aad = b"entry-id:0123456789abcdef";
+        let ct = cipher.encrypt_aad(plaintext, aad).unwrap();
+
+        // Correct AAD roundtrips.
+        assert_eq!(cipher.decrypt_aad(&ct, aad).unwrap().as_slice(), plaintext);
+
+        // Altered AAD -> authentication failure (the AAD is bound to the tag).
+        assert!(matches!(
+            cipher.decrypt_aad(&ct, b"entry-id:ffffffffffffffff"),
+            Err(CryptoError::DecryptionFailed(_))
+        ));
+        // Empty AAD when it was encrypted with AAD -> also a mismatch.
+        assert!(matches!(
+            cipher.decrypt_aad(&ct, b""),
+            Err(CryptoError::DecryptionFailed(_))
+        ));
+
+        // Tampered body with correct AAD -> still fails.
+        let mut body_tampered = ct.clone();
+        body_tampered[24] ^= 0x01;
+        assert!(matches!(
+            cipher.decrypt_aad(&body_tampered, aad),
+            Err(CryptoError::DecryptionFailed(_))
+        ));
+
+        // Tampered nonce with correct AAD -> fails.
+        let mut nonce_tampered = ct.clone();
+        nonce_tampered[0] ^= 0x01;
+        assert!(matches!(
+            cipher.decrypt_aad(&nonce_tampered, aad),
+            Err(CryptoError::DecryptionFailed(_))
+        ));
+
+        // Short input -> parse failure before any auth check.
+        assert!(matches!(
+            cipher.decrypt_aad(&ct[..23], aad),
+            Err(CryptoError::InvalidNonceLength)
+        ));
+
+        // Dropped tag byte -> auth failure.
+        assert!(matches!(
+            cipher.decrypt_aad(&ct[..ct.len() - 1], aad),
+            Err(CryptoError::DecryptionFailed(_))
+        ));
+
+        // A different key can't decrypt even with the right AAD.
+        let other = random_cipher();
+        assert!(matches!(
+            other.decrypt_aad(&ct, aad),
+            Err(CryptoError::DecryptionFailed(_))
+        ));
+    }
+
+    // ========================================================================
+    // Key-type zeroization observation (TH2)
+    //
+    // MasterKey and DerivedKeys both #[derive(Zeroize, ZeroizeOnDrop)]. These
+    // tests prove the derives actually fire: if either derive is removed, the
+    // secret bytes survive `drop_in_place` and the assertion fails.
+    //
+    // Soundness: we place the value in a heap allocation we own, run its
+    // destructor *in place*, then read the SAME still-allocated buffer before
+    // deallocating it. The backing allocation outlives the drop, so this is
+    // NOT a use-after-free — we only read memory we still own, and only free
+    // it after inspecting. Both types are plain byte-array newtypes/structs
+    // (no padding, no non-byte fields), so the whole size is observable bytes.
+    // ========================================================================
+
+    #[test]
+    fn test_master_key_zeroized_on_drop() {
+        use std::alloc::{alloc, dealloc, Layout};
+        use std::ptr;
+
+        unsafe {
+            let layout = Layout::new::<MasterKey>();
+            let p = alloc(layout) as *mut MasterKey;
+            assert!(!p.is_null());
+
+            let secret = [0xABu8; 32];
+            ptr::write(p, MasterKey::from_bytes(secret));
+            // Secret is present before drop.
+            assert_eq!((*p).as_bytes(), &secret);
+
+            // Run the destructor (ZeroizeOnDrop fires here).
+            ptr::drop_in_place(p);
+
+            // Read the raw bytes of the dropped-but-still-allocated value.
+            let raw = std::slice::from_raw_parts(p as *const u8, std::mem::size_of::<MasterKey>());
+            assert!(
+                raw.iter().all(|&b| b == 0),
+                "MasterKey secret bytes must be zeroized on drop (is ZeroizeOnDrop still derived?)"
+            );
+
+            dealloc(p as *mut u8, layout);
+        }
+    }
+
+    #[test]
+    fn test_derived_keys_zeroized_on_drop() {
+        use std::alloc::{alloc, dealloc, Layout};
+        use std::ptr;
+
+        unsafe {
+            let layout = Layout::new::<DerivedKeys>();
+            let p = alloc(layout) as *mut DerivedKeys;
+            assert!(!p.is_null());
+
+            ptr::write(
+                p,
+                DerivedKeys {
+                    encryption_key: [0xCDu8; 32],
+                    auth_key: [0xEFu8; 32],
+                },
+            );
+            assert_eq!((*p).encryption_key, [0xCDu8; 32]);
+            assert_eq!((*p).auth_key, [0xEFu8; 32]);
+
+            ptr::drop_in_place(p);
+
+            let raw =
+                std::slice::from_raw_parts(p as *const u8, std::mem::size_of::<DerivedKeys>());
+            assert!(
+                raw.iter().all(|&b| b == 0),
+                "DerivedKeys subkeys must be zeroized on drop (is ZeroizeOnDrop still derived?)"
+            );
+
+            dealloc(p as *mut u8, layout);
+        }
     }
 }
