@@ -1,9 +1,9 @@
 //! Command handlers.
 //!
-//! Convention: each CLI command is implemented as a free function
-//! `pub fn run(ctx: &CommandCtx, <clap fields>) -> Result<(), Box<dyn std::error::Error>>`
-//! (named after the command) living in a domain handler file in this
-//! directory. The dispatcher in `super::run_command` destructures each
+//! Convention: each CLI command is implemented as a free function named
+//! after the command (e.g. `init`, `add`, `get`) with the signature
+//! `pub fn <command>(ctx: &CommandCtx, <clap fields>) -> Result<(), Box<dyn std::error::Error>>`,
+//! living in a domain handler file in this directory. The dispatcher in `super::run_command` destructures each
 //! `Commands` variant and delegates to exactly one such function, with no
 //! business logic of its own. Add a new command as a new handler function
 //! (or a new handler file), never as an inline match-arm body.
