@@ -29,7 +29,7 @@ use ctap_hid_fido2::public_key_credential_user_entity::PublicKeyCredentialUserEn
 use ctap_hid_fido2::{get_fidokey_devices, FidoKeyHid, FidoKeyHidFactory, LibCfg};
 
 use super::authenticator::{Authenticator, RegisteredCredential};
-use super::{DeviceInfo, Fido2Error, Fido2Result, RP_ID};
+use super::{DeviceInfo, Fido2Error, Fido2Result};
 
 /// Environment variable supplying the authenticator PIN non-interactively.
 const PIN_ENV: &str = "VAULTIC_FIDO2_PIN";
@@ -93,6 +93,16 @@ fn prompt_pin() -> Fido2Result<String> {
 
 /// Heuristically map a `ctap-hid-fido2` error to a [`Fido2Error`], recognising
 /// the common PIN/UV/user-cancel/hmac-secret signatures from its message.
+///
+/// NOTE: `ctap-hid-fido2` 3.5.11 surfaces every failure as an opaque
+/// `anyhow::Error` (a formatted string) rather than a typed error/status enum,
+/// so there is nothing to `match` on — substring matching on the message is the
+/// only classification available at this crate version. This is brittle (an
+/// upstream wording change can silently reroute an error to `DeviceError`), but
+/// acceptable because: (a) the fallback arm is `DeviceError(msg)`, which still
+/// preserves the original message for the user; and (b) the matched variants
+/// only pick a friendlier error kind, never change crypto or control flow.
+/// Revisit if a future release exposes typed CTAP status codes.
 fn map_device_err(err: anyhow::Error) -> Fido2Error {
     let msg = err.to_string();
     let lower = msg.to_lowercase();
@@ -110,6 +120,11 @@ fn map_device_err(err: anyhow::Error) -> Fido2Error {
 }
 
 /// Does this error message indicate the operation needs a client PIN / UV?
+///
+/// Same caveat as [`map_device_err`]: 3.5.11 gives us only a message string, so
+/// this is a substring probe. A false negative here just means the no-PIN
+/// attempt's original error propagates unchanged (we never silently succeed),
+/// so the brittleness is bounded.
 fn needs_pin(err: &anyhow::Error) -> bool {
     let lower = err.to_string().to_lowercase();
     lower.contains("pin") || lower.contains("uv") || lower.contains("user verification")
@@ -133,6 +148,16 @@ impl Authenticator for CtapAuthenticator {
         Ok(devices)
     }
 
+    /// Enroll a new credential. This requires **two** user touches by design:
+    /// one for the `make_credential` ceremony that creates the credential, and
+    /// a second for the immediate `get_assertion` that reads back the
+    /// `hmac-secret` output — CTAP2 never returns that output from registration
+    /// itself, only from an assertion. The two-touch flow is therefore
+    /// unavoidable at enrollment; subsequent unlocks need only a single touch.
+    /// The `eprintln!` prompts below announce each touch so the user knows a
+    /// second tap is expected. The crate's per-call device handles mean the two
+    /// ceremonies cannot share one open handle without reworking the trait, so
+    /// each ceremony opens its own device.
     fn make_credential(
         &self,
         rp_id: &str,
@@ -187,7 +212,7 @@ impl Authenticator for CtapAuthenticator {
         // CTAP2 only yields the hmac-secret output through an assertion, so read
         // it back for the registration salt immediately. A success here is the
         // definitive proof that the device supports the extension.
-        let hmac_secret = self.get_hmac_secret(&credential_id, salt)?;
+        let hmac_secret = self.get_hmac_secret(rp_id, &credential_id, salt)?;
 
         Ok(RegisteredCredential {
             credential_id,
@@ -196,14 +221,19 @@ impl Authenticator for CtapAuthenticator {
         })
     }
 
-    fn get_hmac_secret(&self, credential_id: &[u8], salt: &[u8; 32]) -> Fido2Result<[u8; 32]> {
+    fn get_hmac_secret(
+        &self,
+        rp_id: &str,
+        credential_id: &[u8],
+        salt: &[u8; 32],
+    ) -> Fido2Result<[u8; 32]> {
         let device = Self::open_device()?;
         let challenge = crate::crypto::wrap::generate_challenge();
 
         eprintln!("Touch your FIDO2 device to authenticate...");
 
         let hmac_ext = [AssertionExtension::HmacSecret(Some(*salt))];
-        let no_pin = GetAssertionArgsBuilder::new(RP_ID, &challenge)
+        let no_pin = GetAssertionArgsBuilder::new(rp_id, &challenge)
             .credential_id(credential_id)
             .extensions(&hmac_ext)
             .build();
@@ -213,7 +243,7 @@ impl Authenticator for CtapAuthenticator {
             Ok(a) => a,
             Err(e) if needs_pin(&e) => {
                 pin_holder = Self::resolve_pin()?;
-                let mut builder = GetAssertionArgsBuilder::new(RP_ID, &challenge)
+                let mut builder = GetAssertionArgsBuilder::new(rp_id, &challenge)
                     .credential_id(credential_id)
                     .extensions(&hmac_ext);
                 if let Some(pin) = pin_holder.as_deref() {

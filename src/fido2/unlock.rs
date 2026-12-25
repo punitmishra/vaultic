@@ -99,12 +99,13 @@ pub fn unlock_fido2(
     auth: &dyn Authenticator,
     encrypted_key: &EncryptedVaultKey,
 ) -> Fido2Result<VaultKey> {
-    let (credential_id, hmac_salt) = match &encrypted_key.method_data {
+    let (credential_id, hmac_salt, rp_id) = match &encrypted_key.method_data {
         MethodData::Passkey {
             credential_id,
             hmac_salt,
+            rp_id,
             ..
-        } => (credential_id, hmac_salt),
+        } => (credential_id, hmac_salt, rp_id),
         _ => {
             return Err(Fido2Error::AuthenticationFailed(
                 "unlock method is not a passkey".to_string(),
@@ -113,7 +114,9 @@ pub fn unlock_fido2(
     };
 
     let salt32 = salt_array(hmac_salt)?;
-    let hmac_output = auth.get_hmac_secret(credential_id, &salt32)?;
+    // Drive the assertion with the rp_id stored at registration time so
+    // register and unlock use the same relying-party scope.
+    let hmac_output = auth.get_hmac_secret(rp_id, credential_id, &salt32)?;
 
     let kek = derive_from_passkey_prf(&hmac_output, hmac_salt)
         .map_err(|e| Fido2Error::AuthenticationFailed(e.to_string()))?;
