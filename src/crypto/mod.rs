@@ -15,11 +15,15 @@
 //!
 //! # Key derivation and the master key
 //!
-//! There is **no random "data key"**. The vault master key ([`MasterKey`]) is
-//! *derived deterministically from the password* with Argon2id
-//! ([`KeyDeriver::derive_from_password`]); the same password and recorded
-//! [`KdfParams`](crate::models::KdfParams) always reproduce the same 256-bit
-//! key. Two subkeys are then HKDF-SHA256-expanded from it
+//! In the **default password flow there is no random "data key"**: the vault
+//! master key ([`MasterKey`]) is *derived deterministically from the password*
+//! with Argon2id ([`KeyDeriver::derive_from_password`]); the same password and
+//! recorded [`KdfParams`](crate::models::KdfParams) always reproduce the same
+//! 256-bit key. (The optional v2 multi-method keyring and the FIDO2 path differ:
+//! they use a *randomly generated* Vault Key
+//! [`VaultKey::generate`](keys::VaultKey::generate) /
+//! [`MasterKey::generate`] that is then *wrapped* per unlock method — see the
+//! key-hierarchy section below.) Two subkeys are then HKDF-SHA256-expanded from it
 //! ([`MasterKey::derive_keys`]) — an encryption key and an auth key — with
 //! domain-separation labels (`vaultic-encryption-key-v1` /
 //! `vaultic-auth-key-v1`). Entry data is encrypted with the encryption subkey.
