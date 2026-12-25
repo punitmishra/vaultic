@@ -1,4 +1,6 @@
-//! Vault lifecycle commands: init, unlock, lock, status.
+//! Vault lifecycle commands: init, unlock, lock, status, migrate.
+
+use colored::Colorize;
 
 use crate::cli::ui::*;
 use crate::cli::{agent_bridge, CommandCtx};
@@ -242,5 +244,99 @@ pub fn status(ctx: &CommandCtx) -> Result<(), Box<dyn std::error::Error>> {
         Output::info("Run 'vaultic init <name>' to create a vault");
         println!();
     }
+    Ok(())
+}
+
+pub fn migrate(
+    ctx: &CommandCtx,
+    dry_run: bool,
+    password: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_path = ctx.vault_path.clone();
+
+    use crate::migration::VaultMigrator;
+    use crate::storage::keyring::VaultVersion;
+
+    let migrator = VaultMigrator::new(&vault_path);
+
+    // Check if migration is needed
+    if !migrator.needs_migration() {
+        let version = migrator.current_version();
+        match version {
+            VaultVersion::V2 => {
+                Output::info("Vault is already using v2 format (multi-method unlock)");
+                return Ok(());
+            }
+            VaultVersion::Unknown => {
+                Output::error("Not a valid vault directory");
+                return Ok(());
+            }
+            VaultVersion::V1 => {
+                // Should not happen since needs_migration returned false
+                Output::error("Unexpected vault state");
+                return Ok(());
+            }
+        }
+    }
+
+    Output::header("Vault Migration v1 → v2");
+    Output::info("This will upgrade your vault to support multiple unlock methods");
+    Output::info("(password, recovery key, YubiKey, GPG)");
+    println!();
+
+    // Get password. Supplying --password (or VAULTIC_PASSWORD) signals
+    // non-interactive use, which also skips the confirmation prompt
+    // below so `migrate` is fully scriptable.
+    let non_interactive = password.is_some();
+    let password = match password {
+        Some(p) => p,
+        None => Prompts::master_password(false)?,
+    };
+
+    if dry_run {
+        let spinner = Output::spinner("Checking migration compatibility...");
+        match migrator.dry_run(&password) {
+            Ok(report) => {
+                spinner.finish_with_message("Compatible".green().to_string());
+                println!();
+                Output::field("Entries", &report.entry_count.to_string());
+                Output::field("Vault ID", &report.vault_id.to_string());
+                Output::info("Run without --dry-run to perform the migration");
+            }
+            Err(e) => {
+                spinner.finish_with_message("Failed".red().to_string());
+                Output::error(&format!("Migration check failed: {}", e));
+            }
+        }
+    } else {
+        // Confirm migration (skipped when non-interactive, i.e. a
+        // password was supplied via --password / VAULTIC_PASSWORD).
+        if !non_interactive && !Prompts::confirm("Proceed with migration?", true)? {
+            Output::info("Migration cancelled");
+            return Ok(());
+        }
+
+        let spinner = Output::spinner("Migrating vault...");
+        match migrator.migrate(&password) {
+            Ok(report) => {
+                spinner.finish_with_message("Complete".green().to_string());
+                println!();
+                Output::success("Vault migrated to v2 format!");
+                Output::field("Entries", &report.entry_count.to_string());
+                if let Some(backup_path) = &report.backup_path {
+                    Output::field("Backup", &backup_path.display().to_string());
+                }
+                println!();
+                Output::info("You can now add additional unlock methods with:");
+                Output::info("  vaultic unlock-method add recovery");
+                Output::info("  vaultic unlock-method add yubikey");
+            }
+            Err(e) => {
+                spinner.finish_with_message("Failed".red().to_string());
+                Output::error(&format!("Migration failed: {}", e));
+            }
+        }
+    }
+
     Ok(())
 }
