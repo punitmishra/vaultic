@@ -1,5 +1,7 @@
 //! Command-line argument definitions (clap types).
 
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -240,22 +242,10 @@ pub enum Commands {
         query: Option<String>,
     },
 
-    /// Share an entry
+    /// Share an entry (create a share artifact or receive one)
     Share {
-        /// Entry to share
-        query: String,
-
-        /// Recipient fingerprint or name
-        #[arg(short, long)]
-        to: String,
-
-        /// One-time share (deleted after access)
-        #[arg(long)]
-        one_time: bool,
-
-        /// Expiration in hours
-        #[arg(long)]
-        expires: Option<u32>,
+        #[command(subcommand)]
+        command: ShareCommands,
     },
 
     /// Manage identities (for sharing)
@@ -509,6 +499,43 @@ pub enum CredentialCommands {
     Store,
     /// Erase credentials for a URL
     Erase,
+}
+
+/// Secure sharing subcommands
+#[derive(Subcommand)]
+pub enum ShareCommands {
+    /// Create a share for a recipient (prints a link, or writes a file)
+    Create {
+        /// Entry to share
+        query: String,
+
+        /// Recipient fingerprint or name
+        #[arg(short, long)]
+        to: String,
+
+        /// One-time share (deleted after access)
+        #[arg(long)]
+        one_time: bool,
+
+        /// Expiration in hours
+        #[arg(long)]
+        expires: Option<u32>,
+
+        /// Write the share artifact to this file instead of printing a link
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Receive a share (from a link or a file) and import the entry
+    #[command(alias = "open")]
+    Receive {
+        /// Share link, or path to a share file
+        input: String,
+
+        /// Treat `input` as a file path rather than a link
+        #[arg(long)]
+        from_file: bool,
+    },
 }
 
 #[derive(Subcommand)]

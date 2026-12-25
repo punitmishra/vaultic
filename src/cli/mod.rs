@@ -37,7 +37,7 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Delete { query, force } => handlers::entries::delete(&ctx, query, force),
         Commands::Generate { length, no_uppercase, no_lowercase, no_digits, no_symbols, passphrase, words, copy } => handlers::generate::generate(&ctx, length, no_uppercase, no_lowercase, no_digits, no_symbols, passphrase, words, copy),
         Commands::Search { query } => handlers::entries::search(&ctx, query),
-        Commands::Share { query, to, one_time, expires } => handlers::share::share(&ctx, query, to, one_time, expires),
+        Commands::Share { command } => handlers::share::share(&ctx, command),
         Commands::Identity { command } => handlers::identity::identity(&ctx, command),
         Commands::Suggest { analyze, check_breaches, auto_tag, apply } => handlers::ai::suggest(&ctx, analyze, check_breaches, auto_tag, apply),
         Commands::Exec { entry, command, env_mappings, dry_run } => handlers::ai::exec(&ctx, entry, command, env_mappings, dry_run),
