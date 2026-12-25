@@ -41,6 +41,12 @@ pub enum SharingError {
     #[error("Invalid share data")]
     InvalidShareData,
 
+    #[error("Share payload exceeds the maximum accepted size ({0} bytes); refusing to decode untrusted input of this size")]
+    ShareTooLarge(usize),
+
+    #[error("Entry is too large to encode as a QR code ({0} bytes; QR byte-mode holds at most 2953 bytes). Share it using the link or file form instead.")]
+    ShareTooLargeForQr(usize),
+
     #[error("Not authorized to access this share")]
     NotAuthorized,
 
@@ -351,7 +357,14 @@ impl SharingManager {
         use qrcode::QrCode;
 
         let link = self.create_share_link(share);
-        let code = QrCode::new(link.as_bytes()).map_err(|_| SharingError::InvalidShareData)?;
+        // The envelope link scales with the entry size, and QR byte-mode caps
+        // at 2953 bytes. Surface an oversize entry as a clear, typed error that
+        // points the user at the link/file transport rather than a generic
+        // "invalid share data".
+        let code = QrCode::new(link.as_bytes()).map_err(|e| match e {
+            qrcode::types::QrError::DataTooLong => SharingError::ShareTooLargeForQr(link.len()),
+            _ => SharingError::InvalidShareData,
+        })?;
 
         let image = code.render::<Luma<u8>>().build();
 
@@ -420,6 +433,44 @@ const SHARE_WIRE_VERSION: &str = "v1";
 
 /// URL scheme + path prefix (without the version segment) for share links.
 const SHARE_LINK_PREFIX: &str = "vaultic://share/";
+
+/// Magic prefix identifying the file-transport bytes form of a
+/// [`ShareEnvelope`]. Unlike the link form (which carries its version in the
+/// URL path), the raw bytes form is self-describing via this magic plus a
+/// trailing version byte.
+const SHARE_BYTES_MAGIC: &[u8] = b"VSHR";
+
+/// Numeric wire version for the bytes form. Bumped in lock-step with
+/// [`SHARE_WIRE_VERSION`]; an unknown value is rejected rather than mis-decoded.
+const SHARE_BYTES_VERSION: u8 = 1;
+
+/// Upper bound (bytes) on a serialized [`ShareEnvelope`] accepted from
+/// untrusted input. 512 KiB is generous for a single entry — long notes, an
+/// SSH key, many custom fields — yet bounds attacker-controlled allocation.
+///
+/// Both receive-parsing paths ([`ShareEnvelope::from_link`] and
+/// [`ShareEnvelope::from_bytes`]) enforce this as an up-front cap *and* pass a
+/// size-limited bincode configuration to the decoder, so a crafted payload
+/// with a huge declared length prefix returns a typed error instead of
+/// triggering an unbounded `Vec` pre-allocation / process abort.
+const MAX_ENVELOPE_BYTES: usize = 512 * 1024;
+
+/// Decode a [`ShareEnvelope`] from untrusted bincode bytes using a
+/// size-limited configuration.
+///
+/// An oversized declared length prefix makes bincode return a typed
+/// `LimitExceeded` decode error (mapped to [`SharingError::Decode`]) before it
+/// allocates, so this never panics or aborts on malicious input. An up-front
+/// length cap short-circuits clearly oversized buffers with
+/// [`SharingError::ShareTooLarge`].
+fn decode_envelope_bounded(bytes: &[u8]) -> SharingResult<ShareEnvelope> {
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(SharingError::ShareTooLarge(bytes.len()));
+    }
+    let config = bincode::config::legacy().with_limit::<MAX_ENVELOPE_BYTES>();
+    let (envelope, _) = bincode::serde::decode_from_slice(bytes, config)?;
+    Ok(envelope)
+}
 
 /// A fully self-contained, transportable share artifact.
 ///
@@ -490,14 +541,39 @@ impl ShareEnvelope {
         }
     }
 
-    /// Serialize to raw bincode bytes (for file transport).
+    /// Serialize to the versioned bytes form (for file transport):
+    /// `SHARE_BYTES_MAGIC ‖ SHARE_BYTES_VERSION ‖ bincode(envelope)`.
+    ///
+    /// The magic + version make the bytes form self-describing, mirroring the
+    /// version segment the link form carries in its URL path, so a future
+    /// format change is rejected rather than mis-decoded.
     pub fn to_bytes(&self) -> SharingResult<Vec<u8>> {
-        Ok(encode(self)?)
+        let payload = encode(self)?;
+        let mut out = Vec::with_capacity(SHARE_BYTES_MAGIC.len() + 1 + payload.len());
+        out.extend_from_slice(SHARE_BYTES_MAGIC);
+        out.push(SHARE_BYTES_VERSION);
+        out.extend_from_slice(&payload);
+        Ok(out)
     }
 
-    /// Deserialize from raw bincode bytes (for file transport).
+    /// Deserialize from the versioned bytes form (for file transport).
+    ///
+    /// Processes fully attacker-controlled input: rejects a missing magic, an
+    /// unknown version, an oversized buffer, or a malformed/huge-length payload
+    /// with a typed [`SharingError`] — never panics or aborts.
     pub fn from_bytes(bytes: &[u8]) -> SharingResult<Self> {
-        Ok(decode(bytes)?)
+        // Defensive up-front cap before any framing/decoding work.
+        if bytes.len() > MAX_ENVELOPE_BYTES {
+            return Err(SharingError::ShareTooLarge(bytes.len()));
+        }
+        let rest = bytes
+            .strip_prefix(SHARE_BYTES_MAGIC)
+            .ok_or(SharingError::InvalidShareData)?;
+        let (version, payload) = rest.split_first().ok_or(SharingError::InvalidShareData)?;
+        if *version != SHARE_BYTES_VERSION {
+            return Err(SharingError::UnsupportedShareVersion(version.to_string()));
+        }
+        decode_envelope_bounded(payload)
     }
 
     /// Encode as a versioned `vaultic://share/v1/<b64>` link.
@@ -523,10 +599,19 @@ impl ShareEnvelope {
         if version != SHARE_WIRE_VERSION {
             return Err(SharingError::UnsupportedShareVersion(version.to_string()));
         }
+        // Cap the encoded payload before base64 expansion. The decoded bytes
+        // are bounded again inside `decode_envelope_bounded`, which also passes
+        // a size-limited bincode configuration so a crafted huge-length prefix
+        // cannot trigger an unbounded allocation.
+        if payload.len() > MAX_ENVELOPE_BYTES {
+            return Err(SharingError::ShareTooLarge(payload.len()));
+        }
         let bytes =
             base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
                 .map_err(|_| SharingError::InvalidShareData)?;
-        Self::from_bytes(&bytes)
+        // The link form carries a raw bincode payload (no bytes-form magic),
+        // so decode it directly through the bounded decoder.
+        decode_envelope_bounded(&bytes)
     }
 }
 
@@ -852,6 +937,87 @@ mod tests {
         assert!(matches!(
             bob.open_envelope(&envelope),
             Err(SharingError::SenderVerificationFailed)
+        ));
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_huge_length_prefix_without_panic() {
+        // Craft a well-framed bytes payload whose very first bincode length
+        // prefix (the Uuid, encoded as a length-prefixed byte sequence under
+        // the legacy fixint config) claims u64::MAX bytes. Without a bounded
+        // decode this provokes an unbounded Vec pre-allocation / abort; the
+        // size-limited decoder must instead return a typed Err.
+        let mut malicious = Vec::new();
+        malicious.extend_from_slice(SHARE_BYTES_MAGIC);
+        malicious.push(SHARE_BYTES_VERSION);
+        malicious.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let result = ShareEnvelope::from_bytes(&malicious);
+        assert!(result.is_err(), "huge-length payload must be rejected");
+        assert!(!matches!(
+            result,
+            Err(SharingError::UnsupportedShareVersion(_))
+        ));
+    }
+
+    #[test]
+    fn test_from_link_rejects_huge_length_prefix_without_panic() {
+        // Same attack delivered through the link form: raw bincode payload
+        // (no bytes-form magic) with a gigantic leading length prefix.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&u64::MAX.to_le_bytes());
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &raw);
+        let link = format!("{}{}/{}", SHARE_LINK_PREFIX, SHARE_WIRE_VERSION, encoded);
+
+        let result = ShareEnvelope::from_link(&link);
+        assert!(result.is_err(), "huge-length link payload must be rejected");
+    }
+
+    #[test]
+    fn test_oversize_input_rejected_up_front() {
+        // An input larger than MAX_ENVELOPE_BYTES is refused before decoding,
+        // via both receive paths.
+        let big = vec![0u8; MAX_ENVELOPE_BYTES + 1];
+        assert!(matches!(
+            ShareEnvelope::from_bytes(&big),
+            Err(SharingError::ShareTooLarge(n)) if n == MAX_ENVELOPE_BYTES + 1
+        ));
+
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &big);
+        let link = format!("{}{}/{}", SHARE_LINK_PREFIX, SHARE_WIRE_VERSION, encoded);
+        assert!(matches!(
+            ShareEnvelope::from_link(&link),
+            Err(SharingError::ShareTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_bad_magic_and_unknown_version() {
+        let (_alice, _bob, envelope) = envelope_fixture();
+        let good = envelope.to_bytes().unwrap();
+
+        // Missing / wrong magic → typed error, no panic.
+        let mut no_magic = good.clone();
+        no_magic[0] ^= 0xFF;
+        assert!(matches!(
+            ShareEnvelope::from_bytes(&no_magic),
+            Err(SharingError::InvalidShareData)
+        ));
+
+        // Known magic but an unknown version byte → typed version error.
+        let mut bad_version = good.clone();
+        bad_version[SHARE_BYTES_MAGIC.len()] = 0xFE;
+        assert!(matches!(
+            ShareEnvelope::from_bytes(&bad_version),
+            Err(SharingError::UnsupportedShareVersion(_))
+        ));
+
+        // Empty input (no magic, no version) → typed error, no panic.
+        assert!(matches!(
+            ShareEnvelope::from_bytes(&[]),
+            Err(SharingError::InvalidShareData)
         ));
     }
 }
