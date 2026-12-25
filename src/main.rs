@@ -7,33 +7,10 @@
 //! - Secure sharing with perfect forward secrecy
 //! - Local-first, no cloud dependencies
 
-// Allow unused code during development (many features are stubbed)
-#![allow(dead_code)]
-
 use clap::Parser;
 use std::process::ExitCode;
 
-mod agent;
-mod ai;
-mod cli;
-mod crypto;
-mod export;
-#[cfg(feature = "fido2")]
-mod fido2;
-#[cfg(feature = "gpg")]
-mod gpg;
-mod import;
-mod migration;
-mod models;
-mod recovery;
-mod serialization;
-mod session;
-mod sharing;
-mod storage;
-mod totp;
-mod tui;
-
-use cli::{run_command, Cli};
+use vaultic::cli::{run_command, Cli};
 
 fn main() -> ExitCode {
     // Initialize logging

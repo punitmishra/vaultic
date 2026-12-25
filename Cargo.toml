@@ -52,10 +52,9 @@ sled = "0.34"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 bincode = { version = "2", features = ["serde"] }
-directories = "5.0"
 
 # Async runtime
-tokio = { version = "1.42", features = ["full"] }
+tokio = { version = "1.42", features = ["rt", "rt-multi-thread", "macros", "net", "fs", "signal", "sync", "time", "io-util"] }
 
 # AI Integration (local inference + optional API)
 # Using HTTP client for flexibility - can integrate llama.cpp or ollama
@@ -79,8 +78,8 @@ passwords = "3.1"
 libc = "0.2"
 
 # QR code for sharing and scanning
-qrcode = "0.14"
-rqrr = "0.10"
+qrcode = "0.14"  # generates QR codes (sharing, recovery key display)
+rqrr = "0.10"    # decodes QR codes from images ("totp scan")
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 urlencoding = "2.1.3"
 
