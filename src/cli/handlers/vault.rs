@@ -85,6 +85,7 @@ pub fn unlock(
     ctx: &CommandCtx,
     timeout: u32,
     cli_password: Option<String>,
+    fido2: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session_mgr = crate::session::SessionManager::new()?;
 
@@ -95,6 +96,12 @@ pub fn unlock(
             info.minutes_remaining()
         ));
         return Ok(());
+    }
+
+    // FIDO2 hardware-key unlock takes a completely separate path (no master
+    // password): recover the vault key from a registered passkey credential.
+    if fido2 {
+        return unlock_with_fido2(&ctx.vault_path, &session_mgr, timeout);
     }
 
     let vault_path = ctx.vault_path.clone();
@@ -166,6 +173,86 @@ pub fn unlock(
 
     Output::success(&format!("Vault unlocked for {} minutes", timeout));
     Ok(())
+}
+
+/// Unlock the vault with a registered FIDO2/YubiKey hardware credential.
+///
+/// Builds the default authenticator (real CTAP2 under `--features fido2`),
+/// finds the `Passkey` entry in the keyring, replays the `hmac-secret`
+/// ceremony to recover the vault key, and creates a session exactly as the
+/// password path does. Compiled only under the `fido2` feature; the non-feature
+/// build below returns a clear "rebuild" error instead of panicking.
+#[cfg(feature = "fido2")]
+fn unlock_with_fido2(
+    vault_path: &std::path::Path,
+    session_mgr: &crate::session::SessionManager,
+    timeout: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::crypto::keys::UnlockMethod;
+    use crate::crypto::MasterKey;
+    use crate::storage::keyring::{detect_vault_version, KeyringStorage, VaultVersion};
+
+    if detect_vault_version(vault_path) != VaultVersion::V2 {
+        return Err(
+            "This vault has no keyring; FIDO2 unlock requires a v2 vault. Run 'vaultic migrate' first."
+                .into(),
+        );
+    }
+
+    let keyring_storage = KeyringStorage::new(vault_path);
+    let mut keyring = keyring_storage.load()?;
+
+    // Locate the registered passkey credential.
+    let passkey = keyring
+        .list_methods()
+        .into_iter()
+        .find(|k| matches!(k.method, UnlockMethod::Passkey { .. }))
+        .ok_or(
+            "No FIDO2/passkey unlock method configured. \
+             Add one with 'vaultic unlock-method add yubikey'.",
+        )?
+        .clone();
+
+    let auth = crate::fido2::default_authenticator();
+    let vault_key = crate::fido2::unlock::unlock_fido2(&*auth, &passkey)
+        .map_err(|e| format!("FIDO2 unlock failed: {}", e))?;
+
+    // In a v2 CLI vault the wrapped vault key IS the master key.
+    let master_key = MasterKey::from_bytes(*vault_key.expose());
+    session_mgr.create(vault_path, &master_key, timeout)?;
+
+    // Record the use of this method (best-effort).
+    let id = passkey.id;
+    if let Some(k) = keyring.keys.iter_mut().find(|k| k.id == id) {
+        k.mark_used();
+        let _ = keyring_storage.save(&keyring);
+    }
+
+    // Best-effort: also unlock the daemon so GUI/extension see the same state.
+    match agent_bridge::notify_agent_unlock(vault_path, &master_key) {
+        Ok(true) => Output::info("Also unlocked vaultic-agent."),
+        Ok(false) => {}
+        Err(e) => Output::warning(&format!(
+            "CLI unlocked, but agent did not accept unlock: {}",
+            e
+        )),
+    }
+
+    Output::success(&format!(
+        "Vault unlocked with FIDO2 hardware key for {} minutes",
+        timeout
+    ));
+    Ok(())
+}
+
+/// Non-`fido2` build: every FIDO2 path errors gracefully, never panics.
+#[cfg(not(feature = "fido2"))]
+fn unlock_with_fido2(
+    _vault_path: &std::path::Path,
+    _session_mgr: &crate::session::SessionManager,
+    _timeout: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("FIDO2 unlock is not available in this build. Rebuild with --features fido2.".into())
 }
 
 pub fn lock(_ctx: &CommandCtx) -> Result<(), Box<dyn std::error::Error>> {

@@ -28,7 +28,7 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let ctx = CommandCtx { vault_path: ui::default_vault_path(&cli.vault) };
     match cli.command {
         Commands::Init { name, fido2, high_security, password: cli_password } => handlers::vault::init(&ctx, name, fido2, high_security, cli_password),
-        Commands::Unlock { timeout, password: cli_password } => handlers::vault::unlock(&ctx, timeout, cli_password),
+        Commands::Unlock { timeout, password: cli_password, fido2 } => handlers::vault::unlock(&ctx, timeout, cli_password, fido2),
         Commands::Lock => handlers::vault::lock(&ctx),
         Commands::Add { name, r#type, username, password, generate, length, url, tags, folder, favorite, fields, notes, auto_tag, totp_secret, totp_uri } => handlers::entries::add(&ctx, name, r#type, username, password, generate, length, url, tags, folder, favorite, fields, notes, auto_tag, totp_secret, totp_uri),
         Commands::Get { query, copy, show, qr, field } => handlers::entries::get(&ctx, query, copy, show, qr, field),
