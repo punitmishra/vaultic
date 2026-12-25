@@ -48,7 +48,7 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Health { verbose, check_breaches } => handlers::audit::health(&ctx, verbose, check_breaches),
         Commands::History { query, show, restore } => handlers::audit::history(&ctx, query, show, restore),
         Commands::Tui { theme } => handlers::misc::tui(&ctx, theme),
-        Commands::Config { key, value } => handlers::misc::config(&ctx, key, value),
+        Commands::Config { command } => handlers::misc::config(&ctx, cli.json, cli.vault.clone(), command),
         Commands::Completions { shell } => handlers::misc::completions(&ctx, shell),
         Commands::Batch { command } => handlers::batch::batch(&ctx, command),
         Commands::Credential { command } => handlers::credential::credential(&ctx, command),

@@ -523,13 +523,11 @@ impl eframe::App for VaulticGui {
     }
 }
 
-/// Default vault path matches the CLI: `~/.vaultic`.
+/// Default vault path, resolved through the shared resolver so the GUI agrees
+/// with the CLI: `VAULTIC_VAULT` env > config `default_vault_path` > `~/.vaultic`
+/// (the GUI has no `--vault` flag of its own).
 fn default_vault_path() -> PathBuf {
-    if let Some(home) = dirs::home_dir() {
-        home.join(".vaultic")
-    } else {
-        PathBuf::from(".vaultic")
-    }
+    crate::resolve_vault_path(None)
 }
 
 #[cfg(test)]

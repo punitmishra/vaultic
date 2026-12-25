@@ -163,6 +163,7 @@ pub fn health(
         Output::info("Checking passwords against Have I Been Pwned...");
         let rt = tokio::runtime::Runtime::new()?;
         let config = crate::ai::AiConfig {
+            backend: effective_ai_backend(),
             check_breaches: true,
             enable_suggestions: false,
             ..Default::default()

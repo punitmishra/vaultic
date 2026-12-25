@@ -136,6 +136,17 @@ impl PasswordAi {
         Err(AiError::InsecureEndpoint(url.to_string()))
     }
 
+    /// Visibility shim over the private [`Self::ensure_endpoint_safe`] #47 gate
+    /// so integration tests can prove a config- or env-supplied endpoint is
+    /// accepted or refused *before any network use*. It forwards to the gate
+    /// unchanged and only flattens the typed error to its message — it does not
+    /// alter or weaken the check. Not meant for production call sites, which go
+    /// through [`Self::ensure_endpoint_safe`] directly.
+    #[doc(hidden)]
+    pub fn endpoint_safety_check(url: &str) -> Result<(), String> {
+        Self::ensure_endpoint_safe(url).map_err(|e| e.to_string())
+    }
+
     /// Analyze all entries and generate suggestions
     pub async fn analyze_vault(&self, entries: &[VaultEntry]) -> Vec<AiSuggestion> {
         let mut suggestions = Vec::new();

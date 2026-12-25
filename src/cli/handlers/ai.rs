@@ -99,6 +99,7 @@ pub fn suggest(
         Output::info("Running vault analysis...");
 
         let ai = crate::ai::PasswordAi::new(crate::ai::AiConfig {
+            backend: effective_ai_backend(),
             check_breaches,
             ..Default::default()
         });
@@ -147,6 +148,7 @@ pub fn suggest(
         Output::info("Checking passwords against breach databases...");
 
         let ai = crate::ai::PasswordAi::new(crate::ai::AiConfig {
+            backend: effective_ai_backend(),
             check_breaches: true,
             ..Default::default()
         });

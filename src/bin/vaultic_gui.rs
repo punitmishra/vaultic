@@ -24,8 +24,9 @@ struct Cli {
     socket: Option<PathBuf>,
 
     /// Color theme: default, dracula, solarized-dark, monochrome.
-    #[arg(long, default_value = "default")]
-    theme: String,
+    /// When omitted, falls back to the configured `theme`, then "default".
+    #[arg(long)]
+    theme: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -47,7 +48,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let socket_label = socket_path.display().to_string();
     let app_factory_socket = socket_path.clone();
-    let theme_name = cli.theme.clone();
+    // `--theme` wins; otherwise fall back to the configured theme (which itself
+    // defaults to "default" via the env/file/default chain).
+    let theme_name = cli.theme.clone().unwrap_or_else(|| {
+        vaultic::config::VaulticConfig::effective(&vaultic::config::CliOverrides::default()).theme
+    });
     let runtime_for_factory = std::sync::Arc::new(runtime);
     let runtime_for_drop = runtime_for_factory.clone();
 

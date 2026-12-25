@@ -398,7 +398,8 @@ pub fn generate_and_display_password(
     if copy {
         // Use the auto-clearing helper so a generated password does not linger
         // on the clipboard indefinitely (it also prints the success message).
-        let _ = copy_to_clipboard(&password, 30);
+        // The delay honors the effective config (0 = never auto-clear).
+        let _ = copy_to_clipboard(&password, clipboard_clear_secs());
     }
 
     println!();
@@ -438,6 +439,13 @@ pub(crate) fn md5_hash(input: &str) -> u64 {
 /// Copy to clipboard with auto-clear
 pub fn copy_to_clipboard(text: &str, clear_seconds: u64) -> io::Result<()> {
     copy_to_clipboard_internal(text).map_err(|e| io::Error::other(e.to_string()))?;
+
+    // `0` disables auto-clear entirely: copy, say so, and do not spawn the
+    // clearing thread (the secret stays until the user replaces it).
+    if clear_seconds == 0 {
+        Output::success("Copied to clipboard (auto-clear disabled)");
+        return Ok(());
+    }
 
     Output::success(&format!(
         "Copied to clipboard (clears in {}s)",
@@ -530,16 +538,34 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Get default vault path
+/// Get default vault path.
+///
+/// Delegates to the single shared resolver ([`crate::resolve_vault_path`]) so
+/// the CLI honors `--vault > VAULTIC_VAULT env > config default_vault_path >
+/// ~/.vaultic`.
 pub(crate) fn default_vault_path(cli_vault: &Option<String>) -> std::path::PathBuf {
-    cli_vault
-        .as_ref()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from("."))
-                .join(".vaultic")
-        })
+    crate::resolve_vault_path(cli_vault.as_deref())
+}
+
+/// The effective clipboard auto-clear delay in seconds, honoring the config
+/// file and `VAULTIC_CLIPBOARD_CLEAR_SECS` env (default `30`). `0` means never
+/// auto-clear. Used at every `copy_to_clipboard` call site.
+pub fn clipboard_clear_secs() -> u64 {
+    crate::config::VaulticConfig::effective(&crate::config::CliOverrides::default())
+        .clipboard_clear_secs
+}
+
+/// Build an AI backend from the effective config (`ollama.url` / `ollama.model`),
+/// honoring the config file and `VAULTIC_OLLAMA_URL` / `VAULTIC_OLLAMA_MODEL`
+/// env. The non-loopback plain-HTTP safety check in [`crate::ai::PasswordAi`]
+/// still applies at request time, so a config-supplied non-loopback `http://`
+/// endpoint is still refused.
+pub fn effective_ai_backend() -> crate::ai::AiBackend {
+    let cfg = crate::config::VaulticConfig::effective(&crate::config::CliOverrides::default());
+    crate::ai::AiBackend::Ollama {
+        url: cfg.ollama_url,
+        model: cfg.ollama_model,
+    }
 }
 
 /// Render the agent's slice of `vaultic status`. Three lines worth of

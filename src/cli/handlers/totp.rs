@@ -214,7 +214,7 @@ pub fn totp(ctx: &CommandCtx, command: TotpCommands) -> Result<(), Box<dyn std::
                             format!("{}s remaining", display.remaining).dimmed(),
                         );
                         if copy {
-                            copy_to_clipboard(&view.code, 30)?;
+                            copy_to_clipboard(&view.code, clipboard_clear_secs())?;
                         }
                         return Ok(());
                     }
@@ -292,7 +292,7 @@ pub fn totp(ctx: &CommandCtx, command: TotpCommands) -> Result<(), Box<dyn std::
                 );
 
                 if copy {
-                    copy_to_clipboard(&totp.generate()?, 30)?;
+                    copy_to_clipboard(&totp.generate()?, clipboard_clear_secs())?;
                 }
             }
 
