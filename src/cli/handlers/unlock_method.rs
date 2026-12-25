@@ -66,6 +66,7 @@ pub fn unlock_method(
             method,
             label,
             password,
+            force,
         } => match method {
             UnlockMethodType::Password => {
                 Output::info(
@@ -165,8 +166,7 @@ pub fn unlock_method(
                 Output::info("Tip: Use 'vaultic recovery generate --qr' to display a QR code.");
             }
             UnlockMethodType::Yubikey => {
-                Output::warning("YubiKey setup will be implemented in Phase 3");
-                Output::info("Coming soon: vaultic setup hardware");
+                add_yubikey_method(&vault_path, label, password, force)?;
             }
             UnlockMethodType::Gpg => {
                 Output::warning("GPG unlock method will be implemented in Phase 5");
@@ -182,11 +182,152 @@ pub fn unlock_method(
             Output::info("This will require master password verification");
         }
 
-        UnlockMethodCommands::Test { method } => {
-            Output::info(&format!("Testing {} unlock method...", method));
-            Output::warning("Test functionality will be implemented with each method");
-        }
+        UnlockMethodCommands::Test { method } => match method {
+            UnlockMethodType::Yubikey => test_yubikey_method(&vault_path)?,
+            other => {
+                Output::info(&format!("Testing {} unlock method...", other));
+                Output::warning("Test functionality will be implemented with each method");
+            }
+        },
     }
 
+    Ok(())
+}
+
+/// The MANDATORY sole-method lockout rule, extracted so the real handler and
+/// its tests share ONE implementation.
+///
+/// A FIDO2/hardware key must never become the ONLY way into the vault: losing
+/// it would permanently brick the vault. Adding a passkey never removes an
+/// existing password/recovery method, so the add is safe exactly when the
+/// keyring already has a [`has_password`]/[`has_recovery`] method — or when the
+/// user explicitly passes `--force`.
+///
+/// Returns `true` when adding a hardware key is allowed, `false` when it must
+/// be refused. NOT feature-gated: it only inspects the keyring, so its test
+/// runs on the normal default-build `cargo test`.
+///
+/// [`has_password`]: crate::crypto::keys::VaultKeyring::has_password
+/// [`has_recovery`]: crate::crypto::keys::VaultKeyring::has_recovery
+pub fn fido2_lockout_ok(keyring: &crate::crypto::keys::VaultKeyring, force: bool) -> bool {
+    force || keyring.has_password() || keyring.has_recovery()
+}
+
+/// Register a FIDO2/YubiKey credential as a new unlock method.
+///
+/// Models the recovery-add flow: unlock the vault key with the master
+/// password, then wrap it under a KEK derived from the hardware key's
+/// `hmac-secret` output. Compiled only under `--features fido2`; the
+/// non-feature build errors clearly instead of registering a useless
+/// software passkey.
+#[cfg(feature = "fido2")]
+fn add_yubikey_method(
+    vault_path: &std::path::Path,
+    label: Option<String>,
+    password: Option<String>,
+    force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::crypto::keys::UnlockMethod;
+    use crate::crypto::wrap::unwrap_vault_key;
+    use crate::storage::keyring::KeyringStorage;
+    use crate::storage::KdfParamsStorage;
+
+    let keyring_storage = KeyringStorage::new(vault_path);
+    let mut keyring = keyring_storage.load()?;
+
+    // MANDATORY lockout guard (locked program decision): a hardware key must
+    // never become the ONLY way into the vault, or losing it permanently
+    // bricks the vault. Adding a passkey never removes a password/recovery
+    // method, so it is safe exactly when one of those already exists.
+    if !fido2_lockout_ok(&keyring, force) {
+        Output::error(
+            "Refusing to add a FIDO2 key as the sole unlock method: losing it would \
+             permanently lock you out of this vault.",
+        );
+        Output::info("Keep a password or recovery key, or pass --force to override.");
+        return Ok(());
+    }
+
+    // Unlock the vault key with the master password (same pattern as
+    // recovery-add) so we have plaintext to re-wrap under the hardware KEK.
+    let master_password = match password {
+        Some(p) => p,
+        None => Prompts::master_password(false)?,
+    };
+    let kdf_params = KdfParamsStorage::load(vault_path)?;
+    let password_kek =
+        crate::crypto::kek::derive_from_password(master_password.as_bytes(), &kdf_params)?;
+    let password_encrypted = match keyring.find_by_method(&UnlockMethod::Password) {
+        Some(key) => key,
+        None => {
+            Output::error("Password unlock method not found in keyring.");
+            return Ok(());
+        }
+    };
+    let vault_key = unwrap_vault_key(password_encrypted, &password_kek)?;
+
+    // Enroll the credential and wrap the vault key under the hmac-secret KEK.
+    let auth = crate::fido2::default_authenticator();
+    let fido_label = label.or_else(|| Some("YubiKey".to_string()));
+    let encrypted = crate::fido2::unlock::register_fido2(&*auth, &vault_key, fido_label)
+        .map_err(|e| format!("FIDO2 registration failed: {}", e))?;
+
+    keyring.add_key(encrypted);
+    keyring_storage.save(&keyring)?;
+
+    Output::success("FIDO2 hardware key added as an unlock method.");
+    Output::info("Unlock with it via 'vaultic unlock --fido2'.");
+    Ok(())
+}
+
+/// Non-`fido2` build: refuse gracefully, never panic.
+#[cfg(not(feature = "fido2"))]
+fn add_yubikey_method(
+    _vault_path: &std::path::Path,
+    _label: Option<String>,
+    _password: Option<String>,
+    _force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Output::error("FIDO2/YubiKey support is not compiled into this build.");
+    Output::info("Rebuild with --features fido2 to add a hardware key.");
+    Ok(())
+}
+
+/// Attempt the FIDO2 hmac-secret unlock ceremony and report success/failure
+/// WITHOUT modifying the keyring (the keyring is only read, never saved).
+#[cfg(feature = "fido2")]
+fn test_yubikey_method(vault_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::crypto::keys::UnlockMethod;
+    use crate::storage::keyring::KeyringStorage;
+
+    let keyring_storage = KeyringStorage::new(vault_path);
+    let keyring = keyring_storage.load()?;
+    let passkey = keyring
+        .list_methods()
+        .into_iter()
+        .find(|k| matches!(k.method, UnlockMethod::Passkey { .. }));
+
+    let Some(passkey) = passkey else {
+        Output::error("No FIDO2/passkey unlock method is configured.");
+        Output::info("Add one with 'vaultic unlock-method add yubikey'.");
+        return Ok(());
+    };
+
+    Output::info("Touch your FIDO2 device to test the unlock ceremony...");
+    let auth = crate::fido2::default_authenticator();
+    match crate::fido2::unlock::unlock_fido2(&*auth, passkey) {
+        Ok(_vault_key) => {
+            Output::success("FIDO2 unlock ceremony succeeded (keyring left unchanged).")
+        }
+        Err(e) => Output::error(&format!("FIDO2 unlock ceremony failed: {}", e)),
+    }
+    Ok(())
+}
+
+/// Non-`fido2` build: refuse gracefully, never panic.
+#[cfg(not(feature = "fido2"))]
+fn test_yubikey_method(_vault_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    Output::error("FIDO2/YubiKey support is not compiled into this build.");
+    Output::info("Rebuild with --features fido2 to test a hardware key.");
     Ok(())
 }

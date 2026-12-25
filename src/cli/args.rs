@@ -59,6 +59,11 @@ pub enum Commands {
         /// Master password (for non-interactive use)
         #[arg(long, env = "VAULTIC_PASSWORD", hide = true)]
         password: Option<String>,
+
+        /// Unlock with a registered FIDO2/YubiKey hardware key instead of the
+        /// master password (requires a build with `--features fido2`).
+        #[arg(long)]
+        fido2: bool,
     },
 
     /// Lock the vault
@@ -583,6 +588,12 @@ pub enum UnlockMethodCommands {
         /// Master password (for non-interactive use)
         #[arg(long, env = "VAULTIC_PASSWORD", hide = true)]
         password: Option<String>,
+
+        /// Allow adding a hardware key even when it would become the sole
+        /// unlock method (no password / recovery key left). Losing the key
+        /// would then permanently brick the vault — use with care.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Remove an unlock method
@@ -609,7 +620,8 @@ pub enum UnlockMethodType {
     Password,
     /// BIP39 24-word recovery key
     Recovery,
-    /// YubiKey HMAC-SHA1
+    /// FIDO2 hardware key (YubiKey, etc.) via the CTAP2 hmac-secret extension
+    #[value(alias = "fido2")]
     Yubikey,
     /// GPG/OpenPGP key
     Gpg,
