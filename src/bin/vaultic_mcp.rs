@@ -1,8 +1,9 @@
 //! `vaultic-mcp` — MCP server for AI tool integration.
 //!
 //! This binary implements the Model Context Protocol (MCP), allowing AI
-//! assistants like Claude Code to securely access credentials from Vaultic
-//! without users having to paste secrets in chat.
+//! assistants like Claude Code to request credentials from Vaultic with
+//! per-request user consent, instead of users pasting secrets in chat.
+//! Experimental: see SECURITY.md for the consent model's limits.
 //!
 //! # Architecture
 //!
@@ -13,9 +14,13 @@
 //! # Security Model
 //!
 //! - Vault must be pre-unlocked via `vaultic unlock` (no password over MCP)
-//! - Secret-access tools require user consent (prompted on stderr)
-//! - All credentials stay local (never sent to AI servers)
-//! - Rate limiting prevents credential enumeration
+//! - Secret-access tools require user consent (prompted on /dev/tty,
+//!   fail-closed without a TTY)
+//! - Secrets are returned only to the local MCP client, but then live in
+//!   that client's context; consent does not defend against other
+//!   same-UID processes
+//! - Secret-returning tools are rate-limited; read-only metadata tools
+//!   (list/search/status) do not prompt
 //!
 //! # Usage
 //!

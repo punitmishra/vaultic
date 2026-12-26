@@ -32,9 +32,14 @@ are unsupported.
 
 | Version | Supported |
 |---------|-----------|
-| 2.2.x   | ✅ Yes    |
-| 2.1.x   | ⚠️ Critical fixes only |
-| < 2.1   | ❌ No     |
+| 2.3.x   | ✅ Yes    |
+| 2.2.x   | ⚠️ Critical fixes only |
+| < 2.2   | ❌ No     |
+
+Vaultic is **experimental and has had no external security audit**.
+Use it with non-critical credentials and keep your existing password
+manager. Known design limits are tracked in
+[`docs/audit-tasks.md`](docs/audit-tasks.md).
 
 ## Threat model (in scope)
 
@@ -64,9 +69,13 @@ What we defend against:
   the vault itself — it requires a vault already unlocked via `vaultic
   unlock`, and it inherits the agent's same-UID socket protection. Every
   secret-returning tool (`get_password`, `get_credential`, `get_totp`)
-  prompts for explicit consent on stderr and is rate-limited (10/min), so a
-  connected AI can't silently enumerate credentials. Secrets are returned to
-  the local MCP client only; the server sends nothing to remote AI services.
+  prompts for explicit consent on `/dev/tty` (fail-closed without a TTY)
+  and is rate-limited (10/min). Consent is a check on the MCP client
+  path only: it does not defend against other same-UID processes (see
+  Out of scope), and read-only metadata tools (list/search/status) do
+  not prompt. Secrets are returned to the local MCP client only, but
+  once returned they are in that client's context, which for a
+  cloud-hosted model means they leave this machine.
   See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) for the full tool list and
   consent model.
 - **Malformed wire frames.** Frames are length-prefixed and capped at 1 MiB.
@@ -84,10 +93,12 @@ the threat model:
 - **Same-UID malicious code.** Code running as your user can read your
   process memory, ptrace, snoop your X server, etc. There's no meaningful
   defense at the OS-process boundary, so we don't pretend to build one.
-- **Anti-forensics / mlock.** The daemon's master key is not currently
-  `mlock`'d; under memory pressure it may swap to disk. A dedicated
-  secret-bytes allocator with `MCL_FUTURE` is on the roadmap (tracked in
-  [#24](https://github.com/punitmishra/vaultic/issues/24)) but not shipped.
+- **Anti-forensics / mlock.** The daemon's held key is `mlock`'d on a
+  best-effort basis (with a warning if locking fails); other secret
+  material in CLI/GUI processes is not locked and may swap to disk
+  under memory pressure. A dedicated secret-bytes allocator with
+  `MCL_FUTURE` remains roadmap work
+  ([#24](https://github.com/punitmishra/vaultic/issues/24)).
 - **Auditable access logs.** The daemon does not log which entries were
   accessed. Adding this requires careful thought about where logs live and
   who can read them.
@@ -101,9 +112,8 @@ the threat model:
 - **Windows** is not supported (no named-pipe transport, no peer-cred
   equivalent yet). Don't run the daemon on Windows expecting the same
   guarantees.
-- **Master key is not `mlock`'d.** Under memory pressure the daemon's key
-  region may swap to disk. Tracked in
-  [#24](https://github.com/punitmishra/vaultic/issues/24).
+- **mlock is best-effort and daemon-only.** See Anti-forensics above;
+  tracked in [#24](https://github.com/punitmishra/vaultic/issues/24).
 
 > The `sequoia-openpgp 1.x` advisory (RUSTSEC-2025-0136) that used to be
 > listed here was cleared by the 2.3 bump in
