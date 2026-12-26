@@ -110,8 +110,13 @@ impl SessionManager {
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".vaultic");
 
-        // Ensure directory exists
+        // Ensure directory exists with owner-only permissions.
         fs::create_dir_all(&vaultic_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&vaultic_dir, fs::Permissions::from_mode(0o700));
+        }
 
         let session_path = vaultic_dir.join(".session");
         let machine_key = derive_machine_key();
@@ -454,15 +459,25 @@ fn decompress(data: &[u8]) -> SessionResult<Vec<u8>> {
 
 /// Write file with secure permissions (owner read/write only)
 fn write_secure(path: &Path, data: &[u8]) -> SessionResult<()> {
-    fs::write(path, data)?;
-
+    // Owner-only from creation (no write-then-chmod window), and re-assert
+    // the mode for a pre-existing file.
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut f = opts.open(path)?;
+        f.write_all(data)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, permissions)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-
     Ok(())
 }
 

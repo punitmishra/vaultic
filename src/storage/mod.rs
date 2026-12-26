@@ -132,11 +132,62 @@ pub struct VaultStorage {
     metadata: Option<VaultMetadata>,
 }
 
+/// Restrict vault directory/file permissions explicitly (0700/0600 on Unix)
+/// instead of inheriting whatever the process umask produces. Vault files
+/// are ciphertext, but keyring/KDF metadata and sled files should not be
+/// world-readable under a permissive umask. Best-effort for individual
+/// sled-internal files; the directory mode is the load-bearing control.
+pub(crate) fn harden_vault_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                if let Ok(ft) = entry.file_type() {
+                    let mode = if ft.is_dir() { 0o700 } else { 0o600 };
+                    let _ = std::fs::set_permissions(
+                        entry.path(),
+                        std::fs::Permissions::from_mode(mode),
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Create/truncate `path` with owner-only permissions from the first byte
+/// (no write-then-chmod window on Unix).
+pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 impl VaultStorage {
     /// Open or create a vault at the given path
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
         let path = path.as_ref().to_path_buf();
         let db = Self::open_db_with_retry(&path)?;
+        harden_vault_permissions(&path);
 
         Ok(Self {
             db,
@@ -237,6 +288,7 @@ impl VaultStorage {
 
         // Save KDF params separately (unencrypted) so we can load them during unlock
         KdfParamsStorage::save(&path, &metadata.kdf_params)?;
+        harden_vault_permissions(&path);
 
         Ok(storage)
     }
@@ -844,15 +896,8 @@ impl KdfParamsStorage {
         // a torn write: stage into a sibling temp file, fsync its contents, then
         // atomically rename over the target (same filesystem).
         let tmp_path = file_path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp_path)
-                .map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
-            f.write_all(json.as_bytes())
-                .map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
-            f.sync_all()
-                .map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
-        }
+        write_owner_only(&tmp_path, json.as_bytes())
+            .map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
         std::fs::rename(&tmp_path, &file_path)
             .map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
         Ok(())
@@ -912,6 +957,51 @@ mod tests {
         let entries = storage2.list_entries().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "GitHub");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_vault_permissions_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let vault_path = dir.path().join("perm_vault");
+        let master_key = MasterKey::generate();
+        let kdf_params = crate::crypto::KeyDeriver::generate_params();
+        let storage = VaultStorage::create(
+            &vault_path,
+            "Perms",
+            &master_key,
+            kdf_params,
+            "fp".to_string(),
+        )
+        .unwrap();
+        drop(storage);
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&vault_path), 0o700, "vault dir must be 0700");
+        for name in ["kdf_params.json"] {
+            assert_eq!(mode(&vault_path.join(name)), 0o600, "{name} must be 0600");
+        }
+        for entry in std::fs::read_dir(&vault_path).unwrap().flatten() {
+            let m = mode(&entry.path());
+            assert!(
+                m == 0o600 || m == 0o700,
+                "{:?} has mode {m:o}, expected owner-only",
+                entry.path()
+            );
+        }
+
+        // Loosen everything, reopen, and expect open() to re-harden.
+        std::fs::set_permissions(&vault_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            vault_path.join("kdf_params.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let storage = VaultStorage::open(&vault_path).unwrap();
+        drop(storage);
+        assert_eq!(mode(&vault_path), 0o700);
+        assert_eq!(mode(&vault_path.join("kdf_params.json")), 0o600);
     }
 
     #[test]
