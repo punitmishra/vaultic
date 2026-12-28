@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::crypto::keys::VaultKeyring;
 
-use super::StorageError;
+use super::{harden_vault_permissions, write_owner_only, StorageError};
 
 /// Manages keyring file storage
 pub struct KeyringStorage {
@@ -49,11 +49,15 @@ impl KeyringStorage {
             fs::create_dir_all(parent).map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
         }
 
-        // Write atomically using a temp file
+        // Write atomically using an owner-only temp file, then rename.
         let temp_path = self.path.with_extension("json.tmp");
-        fs::write(&temp_path, &json).map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
+        write_owner_only(&temp_path, json.as_bytes())
+            .map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
         fs::rename(&temp_path, &self.path)
             .map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
+        if let Some(parent) = self.path.parent() {
+            harden_vault_permissions(parent);
+        }
 
         Ok(())
     }
@@ -90,6 +94,11 @@ impl KeyringStorage {
 
         fs::copy(&self.path, &backup_path)
             .map_err(|e| StorageError::Database(sled::Error::Io(e)))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
+        }
 
         Ok(backup_path)
     }

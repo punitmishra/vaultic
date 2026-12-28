@@ -1,6 +1,11 @@
 # Vaultic
 
-A **local-first, encrypted password manager** in Rust. No cloud, no account, no telemetry.
+A **local-first, encrypted password manager** in Rust. No cloud account, no telemetry.
+
+> **Experimental and unaudited.** No external security audit has been
+> performed. Try Vaultic with non-critical credentials and keep your
+> existing password manager; see [`SECURITY.md`](SECURITY.md) and
+> [`docs/audit-tasks.md`](docs/audit-tasks.md) for known limits.
 Your vault is a directory of encrypted files on your machine — CLI, TUI, daemon, GUI, and
 MCP server all sharing one on-disk format.
 
@@ -26,10 +31,12 @@ vaultic init -n "My Vault"
 vaultic unlock
 ```
 
-> Homebrew (`brew install vaultic`), `cargo install vaultic` from
-> crates.io, and pre-built release binaries all land with the **v2.3.0**
-> release. Until then, build from source (above) or from a checkout.
-> See [`ROADMAP.md`](ROADMAP.md) § Release chores.
+> Current release: **v2.3.3**. The Homebrew formula in `Formula/` carries
+> real checksums kept current by the release workflow, and pre-built
+> binaries are published on the
+> [releases page](https://github.com/punitmishra/vaultic/releases).
+> `cargo install vaultic` from crates.io is not yet available; use
+> `cargo install --git` (above), Homebrew, or a release tarball.
 
 ## Security
 
@@ -45,14 +52,14 @@ vaultic unlock
 
 Vaultic ships four programs that share one library and one on-disk
 vault format. The newest, `vaultic-mcp`, landed after the 2.2.0
-release and ships in v2.3.0 (it's already in the source tree):
+release and ships since v2.3.0:
 
 | Binary | What it does |
 |---|---|
 | `vaultic` | The CLI + TUI. Original surface — init, unlock, add, list, search, import/export, recovery key, sharing, TOTP, and a full-screen ratatui mode (`vaultic tui`). When `vaultic-agent` is running and unlocked for the active vault, list/get/search/totp automatically route through it instead of opening the on-disk vault directly. |
 | `vaultic-agent` | A long-running Unix-socket daemon, like `ssh-agent`. Holds an unlocked vault key in memory; serves the CLI, GUI, and MCP server over a typed JSON-over-Unix-socket protocol. Peer-credential auth, 15-minute inactivity lock, graceful shutdown. |
 | `vaultic-gui` | An [eframe](https://github.com/emilk/egui)/egui desktop app. Talks to `vaultic-agent`. Unlock screen, entry list with fuzzy search, detail view, add/edit/delete forms (read-write), live TOTP codes, four built-in themes, vim-style keyboard nav, 30-second clipboard auto-clear. Runs Argon2id locally so the password never leaves the GUI process. |
-| `vaultic-mcp` | [Model Context Protocol](https://modelcontextprotocol.io/) server for AI tool integration. Lets Claude Code and other MCP-compatible assistants securely access vault credentials without pasting secrets in chat. User consent prompts, rate limiting, all credentials stay local. See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md). |
+| `vaultic-mcp` | [Model Context Protocol](https://modelcontextprotocol.io/) server for AI tool integration (experimental). Lets MCP-compatible assistants request vault credentials with per-request user consent instead of pasted secrets. Note: a secret returned to an MCP client enters that client's context, and consent does not defend against other same-user processes — see [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) and [`SECURITY.md`](SECURITY.md). |
 
 Wire format and threat model for the agent ↔ client conversation are
 documented in [`docs/AGENT_PROTOCOL.md`](docs/AGENT_PROTOCOL.md). The
@@ -163,8 +170,10 @@ When `vaultic-agent` is running and unlocked for the active vault:
 - **Add / edit / delete entries** via egui forms (read-write, routed
   through the daemon's write methods)
 - Live TOTP code with 1-second refresh + countdown progress bar
-- Copy-to-clipboard with **30-second auto-clear** (sentinel-matched
-  so your later clipboard contents aren't trampled)
+- Copy-to-clipboard with **30-second auto-clear in the GUI/TUI**
+  (long-lived processes; sentinel-matched so your later clipboard
+  contents aren't trampled). Short-lived CLI copies cannot guarantee
+  auto-clear — the clearing thread exits with the CLI process.
 - Four themes shared by name with the TUI: `default`, `dracula`,
   `solarized-dark`, `monochrome`. Hot-swappable.
 - Vim-style keyboard nav: `j` / `k` / arrows / `/` / `Esc`
@@ -176,9 +185,13 @@ When `vaultic-agent` is running and unlocked for the active vault:
 - Talks to `vaultic-agent` over its Unix socket — the vault must be
   unlocked via `vaultic unlock` first; no password ever crosses MCP
 - Secret-returning tools (`get_password`, `get_credential`, `get_totp`)
-  prompt for **explicit consent on stderr**; read-only tools
+  prompt for **explicit consent on /dev/tty** (fail-closed without a
+  TTY); read-only tools
   (`vault_status`, `list_entries`, `search_entries`) don't
-- Rate-limited to 10 credential requests/minute; all secrets stay local
+- Rate-limited to 10 credential requests/minute. Secrets are returned
+  only to the local MCP client, but once returned they are in that
+  client's context — treat MCP access as scoped/throwaway credentials
+  while this is experimental
 - See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) for setup
 
 #### FIDO2 / YubiKey unlock (`--features fido2`)
@@ -210,16 +223,10 @@ When `vaultic-agent` is running and unlocked for the active vault:
 
 ## Installation
 
-Until the v2.3.0 release pipeline runs, **From Source** (below) is the
-supported path.
+Current release: **v2.3.3**. Homebrew, release tarballs, and building
+from source are all supported; crates.io is not yet published.
 
-### Homebrew (macOS/Linux) — with v2.3.0
-
-> ⏳ **Pending the v2.3.0 release.** The formula in `Formula/` still
-> carries placeholder checksums and points at release artifacts that
-> don't exist yet (the pipeline is blocked on the CI billing lock,
-> [#8](https://github.com/punitmishra/vaultic/issues/8)). Build from
-> source below until then.
+### Homebrew (macOS/Linux)
 
 ```bash
 brew tap punitmishra/vaultic
@@ -247,16 +254,11 @@ cp target/release/vaultic /usr/local/bin/
 vaultic --version
 ```
 
-### Direct Download — with v2.3.0
+### Direct Download
 
-> ⏳ **Pending the v2.3.0 release** (blocked on the CI billing lock,
-> [#8](https://github.com/punitmishra/vaultic/issues/8)). The latest
-> tagged release is v2.1.0; the artifact names below are what the
-> release workflow will publish. Each tarball ships `vaultic`,
-> `vaultic-agent`, and `vaultic-mcp`; the x86_64 macOS/Linux builds
-> also include `vaultic-gui`.
-
-Once published, download pre-built binaries from the [releases page](https://github.com/punitmishra/vaultic/releases):
+Download pre-built binaries from the [releases page](https://github.com/punitmishra/vaultic/releases).
+Each tarball ships `vaultic`, `vaultic-agent`, and `vaultic-mcp`; the
+x86_64 macOS/Linux builds also include `vaultic-gui`:
 - macOS (Intel): `vaultic-macos-x86_64.tar.gz`
 - macOS (Apple Silicon): `vaultic-macos-aarch64.tar.gz`
 - Linux (x86_64): `vaultic-linux-x86_64.tar.gz`
@@ -324,7 +326,7 @@ cargo build --release
 #  2. Type your master password, hit Enter
 #  3. Browse + fuzzy-search entries
 #  4. Live TOTP codes appear in the detail pane for entries that have them
-#  5. Copy auto-clears the clipboard after 30 seconds
+#  5. Copy auto-clears the clipboard after 30 seconds (GUI process)
 
 # In a third terminal you can probe the daemon
 ./target/release/vaultic-agent status
