@@ -140,10 +140,7 @@ fn credential_matches(
     }
     let norm = |p: &str| p.trim_matches('/').to_string();
     let (entry_path, req_path) = (norm(&path), norm(&req.path));
-    if !entry_path.is_empty() && !req_path.is_empty() && entry_path != req_path {
-        return false;
-    }
-    true
+    entry_path.is_empty() || req_path.is_empty() || entry_path == req_path
 }
 
 fn open_unlocked_storage() -> Result<crate::storage::VaultStorage, Box<dyn std::error::Error>> {

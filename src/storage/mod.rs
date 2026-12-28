@@ -979,9 +979,11 @@ mod tests {
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&vault_path), 0o700, "vault dir must be 0700");
-        for name in ["kdf_params.json"] {
-            assert_eq!(mode(&vault_path.join(name)), 0o600, "{name} must be 0600");
-        }
+        assert_eq!(
+            mode(&vault_path.join("kdf_params.json")),
+            0o600,
+            "kdf_params.json must be 0600"
+        );
         for entry in std::fs::read_dir(&vault_path).unwrap().flatten() {
             let m = mode(&entry.path());
             assert!(
